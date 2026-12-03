@@ -8,6 +8,7 @@ from metrics import (
     calculate_bpp,
     calculate_compression_ratio,
     calculate_mae,
+    calculate_ms_ssim,
     calculate_psnr,
     calculate_rate_distortion,
     calculate_ssim,
@@ -165,6 +166,100 @@ def test_bd_rate_validation_errors():
         calculate_bd_rate(r_ok, [30.0, 30.0, 34.0, 37.0], r_ok, p_ok)
     with pytest.raises(ValueError, match="No overlapping PSNR"):
         calculate_bd_rate(r_ok, [20.0, 21.0, 22.0, 23.0], r_ok, p_ok)
+
+
+def test_ms_ssim_identical_and_scale_invariant():
+    rng = np.random.default_rng(42)
+    img_gray = rng.integers(0, 256, size=(192, 192), dtype=np.uint8)
+    img_rgb = rng.integers(0, 256, size=(192, 192, 3), dtype=np.uint8)
+    constant = np.full((176, 176), 128, dtype=np.uint8)
+
+    assert calculate_ms_ssim(constant, constant) == 1.0
+    assert calculate_ms_ssim(img_gray, img_gray) == 1.0
+    assert calculate_ms_ssim(img_rgb, img_rgb) == 1.0
+
+    # Normalized float32 [0, 1] with max_val=1.0 should match uint8 [0, 255] with max_val=255.0
+    noisy_rgb = np.clip(img_rgb.astype(np.int16) + rng.integers(-15, 16, size=img_rgb.shape), 0, 255).astype(np.uint8)
+    ms_uint8 = calculate_ms_ssim(img_rgb, noisy_rgb, max_val=255.0)
+    ms_float = calculate_ms_ssim(
+        img_rgb.astype(np.float32) / 255.0,
+        noisy_rgb.astype(np.float32) / 255.0,
+        max_val=1.0,
+    )
+    assert ms_uint8 == ms_float
+
+
+def test_ms_ssim_monotonic_degradation_and_odd_dimensions():
+    rng = np.random.default_rng(7)
+    # Odd spatial dimensions slightly above minimum 176x176 for 5 scales, win_size=11
+    orig = rng.integers(20, 235, size=(177, 179, 3), dtype=np.uint8)
+    mild = np.clip(orig.astype(np.int16) + rng.integers(-5, 6, size=orig.shape), 0, 255).astype(np.uint8)
+    heavy = np.clip(orig.astype(np.int16) + rng.integers(-40, 41, size=orig.shape), 0, 255).astype(np.uint8)
+
+    score_mild = calculate_ms_ssim(orig, mild)
+    score_heavy = calculate_ms_ssim(orig, heavy)
+
+    assert 0.0 < score_heavy < score_mild < 1.0
+
+    # 2D grayscale with odd dimensions also works
+    gray_orig = orig[:, :, 0]
+    gray_mild = mild[:, :, 0]
+    assert 0.0 < calculate_ms_ssim(gray_orig, gray_mild) < 1.0
+
+
+def test_ms_ssim_custom_weights_and_anticorrelated_bounds():
+    rng = np.random.default_rng(99)
+    small = rng.integers(0, 256, size=(64, 64, 3), dtype=np.uint8)
+    small_distorted = np.clip(small.astype(np.int16) + 20, 0, 255).astype(np.uint8)
+
+    # 3 scales with win_size=11 requires min 44x44, fits 64x64
+    score_norm = calculate_ms_ssim(small, small_distorted, weights=(0.2, 0.5, 0.3))
+    score_unnorm = calculate_ms_ssim(small, small_distorted, weights=(2.0, 5.0, 3.0))
+    assert score_norm == score_unnorm
+    assert 0.0 < score_norm < 1.0
+
+    # Anticorrelated / inverted images must remain bounded in [0.0, 1.0] without NaN
+    grad = np.tile(np.linspace(0, 255, 176, dtype=np.float64), (176, 1))
+    inv = 255.0 - grad
+    score_inv = calculate_ms_ssim(grad, inv)
+    assert 0.0 <= score_inv <= 1.0
+    assert score_inv < 0.5
+
+
+def test_ms_ssim_validation_errors():
+    img = np.zeros((176, 176, 3), dtype=np.uint8)
+    too_small = np.zeros((175, 176, 3), dtype=np.uint8)
+
+    with pytest.raises(ValueError, match="same dimensions"):
+        calculate_ms_ssim(img, np.zeros((176, 175, 3), dtype=np.uint8))
+    with pytest.raises(ValueError, match="empty"):
+        calculate_ms_ssim(np.array([], dtype=np.uint8), np.array([], dtype=np.uint8))
+    with pytest.raises(ValueError, match="2D \\(H, W\\) or 3D \\(H, W, C\\)"):
+        calculate_ms_ssim(np.zeros((176,), dtype=np.uint8), np.zeros((176,), dtype=np.uint8))
+    with pytest.raises(ValueError, match="2D \\(H, W\\) or 3D \\(H, W, C\\)"):
+        calculate_ms_ssim(np.zeros((1, 176, 176, 3)), np.zeros((1, 176, 176, 3)))
+    with pytest.raises(ValueError, match="finite values"):
+        bad = img.astype(np.float64)
+        bad[0, 0, 0] = float("nan")
+        calculate_ms_ssim(img.astype(np.float64), bad)
+    with pytest.raises(ValueError, match="at least 176x176"):
+        calculate_ms_ssim(too_small, too_small)
+    with pytest.raises(ValueError, match="win_size must be an odd integer >= 3"):
+        calculate_ms_ssim(img, img, win_size=10)
+    with pytest.raises(ValueError, match="win_size must be an odd integer >= 3"):
+        calculate_ms_ssim(img, img, win_size=True)
+    with pytest.raises(ValueError, match="sigma must be positive"):
+        calculate_ms_ssim(img, img, sigma=0.0)
+    with pytest.raises(ValueError, match="max_val must be positive"):
+        calculate_ms_ssim(img, img, max_val=float("nan"))
+    with pytest.raises(ValueError, match="k1 and k2 must be positive"):
+        calculate_ms_ssim(img, img, k2=-0.03)
+    with pytest.raises(ValueError, match="non-empty 1D sequence"):
+        calculate_ms_ssim(img, img, weights=[])
+    with pytest.raises(ValueError, match="finite non-negative"):
+        calculate_ms_ssim(img, img, weights=[0.5, -0.1, 0.5])
+    with pytest.raises(ValueError, match="positive sum"):
+        calculate_ms_ssim(img, img, weights=[0.0, 0.0])
 
 
 if __name__ == "__main__":
