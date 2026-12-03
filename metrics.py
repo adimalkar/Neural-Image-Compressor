@@ -1,7 +1,11 @@
 import math
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
+
+_DEFAULT_MS_SSIM_WEIGHTS: tuple[float, ...] = (0.0448, 0.2856, 0.3001, 0.2363, 0.1333)
 
 
 def _validate_image_pair(
@@ -13,6 +17,43 @@ def _validate_image_pair(
     if original.size == 0:
         raise ValueError("Input images cannot be empty.")
     return original.astype(np.float64), compressed.astype(np.float64)
+
+
+def _validate_ssim_params(max_val: float, k1: float, k2: float) -> tuple[float, float]:
+    """Validate SSIM range/stability parameters and return (c1, c2)."""
+    if not math.isfinite(max_val) or max_val <= 0:
+        raise ValueError("max_val must be positive.")
+    if not (math.isfinite(k1) and math.isfinite(k2)) or k1 <= 0 or k2 <= 0:
+        raise ValueError("Stability constants k1 and k2 must be positive.")
+    return (k1 * max_val) ** 2, (k2 * max_val) ** 2
+
+
+def _gaussian_kernel_1d(win_size: int, sigma: float) -> np.ndarray:
+    """Create a normalized 1D Gaussian kernel of length win_size."""
+    coords = np.arange(win_size, dtype=np.float64) - (win_size - 1) / 2.0
+    kernel = np.exp(-(coords**2) / (2.0 * sigma**2))
+    return kernel / np.sum(kernel)
+
+
+def _gaussian_blur_valid(image: np.ndarray, kernel: np.ndarray) -> np.ndarray:
+    """Apply separable 2D valid convolution along spatial axes (H, W) of a 2D or 3D array."""
+    win_size = kernel.shape[0]
+    conv_y = sliding_window_view(image, win_size, axis=0) @ kernel
+    return sliding_window_view(conv_y, win_size, axis=1) @ kernel
+
+
+def _downsample_2x(image: np.ndarray) -> np.ndarray:
+    """Downsample a 2D or 3D image by a factor of 2 using 2x2 average pooling."""
+    h, w = image.shape[:2]
+    even_h = h - (h % 2)
+    even_w = w - (w % 2)
+    cropped = image[:even_h, :even_w]
+    return 0.25 * (
+        cropped[0::2, 0::2]
+        + cropped[1::2, 0::2]
+        + cropped[0::2, 1::2]
+        + cropped[1::2, 1::2]
+    )
 
 
 def calculate_psnr(
@@ -111,15 +152,9 @@ def calculate_ssim(
     Returns:
         float: SSIM index ranging from -1 to 1 (1 indicates perfect structural match)
     """
-    if max_val <= 0:
-        raise ValueError("max_val must be positive.")
-    if k1 <= 0 or k2 <= 0:
-        raise ValueError("Stability constants k1 and k2 must be positive.")
+    c1, c2 = _validate_ssim_params(max_val, k1, k2)
 
     orig, comp = _validate_image_pair(original, compressed)
-
-    c1 = (k1 * max_val) ** 2
-    c2 = (k2 * max_val) ** 2
 
     mu_x = float(np.mean(orig))
     mu_y = float(np.mean(comp))
@@ -135,6 +170,108 @@ def calculate_ssim(
 
     ssim = max(-1.0, min(1.0, numerator / denominator))
     return round(ssim, 4)
+
+
+def calculate_ms_ssim(
+    original: np.ndarray,
+    compressed: np.ndarray,
+    k1: float = 0.01,
+    k2: float = 0.03,
+    max_val: float = 255.0,
+    win_size: int = 11,
+    sigma: float = 1.5,
+    weights: Sequence[float] = _DEFAULT_MS_SSIM_WEIGHTS,
+) -> float:
+    """
+    Calculate Multi-Scale Structural Similarity Index Measure (MS-SSIM).
+
+    Implements Wang et al. (2003) multi-scale perceptual quality assessment across
+    dyadic image pyramid scales using a separable 2D Gaussian window. Contrast and
+    structure similarity are evaluated at every scale, and luminance similarity is
+    incorporated at the coarsest scale.
+
+    Args:
+        original (np.ndarray): Original 2D (H, W) or 3D (H, W, C) image array.
+        compressed (np.ndarray): Compressed/reconstructed image array of same shape.
+        k1 (float): Small constant to stabilize division near zero luminance.
+        k2 (float): Small constant to stabilize division near zero contrast.
+        max_val (float): Dynamic range of pixel values (255.0 for 8-bit, 1.0 for float).
+        win_size (int): Odd side length >= 3 of the square Gaussian window.
+        sigma (float): Standard deviation of the Gaussian window.
+        weights (Sequence[float]): Non-negative per-scale weights (normalized internally);
+            defaults to the 5-scale Wang et al. (2003) weights.
+
+    Returns:
+        float: MS-SSIM score in [0.0, 1.0] (1.0 indicates identical structure).
+    """
+    c1, c2 = _validate_ssim_params(max_val, k1, k2)
+
+    if isinstance(win_size, bool) or not isinstance(win_size, int) or win_size < 3 or win_size % 2 == 0:
+        raise ValueError("win_size must be an odd integer >= 3.")
+    if not math.isfinite(sigma) or sigma <= 0:
+        raise ValueError("sigma must be positive.")
+
+    w_arr = np.asarray(weights, dtype=np.float64)
+    if w_arr.ndim != 1 or w_arr.size == 0:
+        raise ValueError("weights must be a non-empty 1D sequence.")
+    if not np.all(np.isfinite(w_arr)) or np.any(w_arr < 0) or np.sum(w_arr) <= 0:
+        raise ValueError(
+            "weights must contain finite non-negative values with a positive sum."
+        )
+    norm_weights = w_arr / np.sum(w_arr)
+
+    orig, comp = _validate_image_pair(original, compressed)
+    if orig.ndim not in (2, 3):
+        raise ValueError("Input images must be 2D (H, W) or 3D (H, W, C) arrays.")
+    if not (np.all(np.isfinite(orig)) and np.all(np.isfinite(comp))):
+        raise ValueError("Input images must contain only finite values.")
+
+    num_scales = len(norm_weights)
+    h, w = orig.shape[:2]
+    min_required = win_size * (2 ** (num_scales - 1))
+    if h < min_required or w < min_required:
+        raise ValueError(
+            f"Image spatial dimensions ({h}x{w}) must be at least "
+            f"{min_required}x{min_required} for {num_scales} scales "
+            f"with win_size={win_size}."
+        )
+
+    kernel = _gaussian_kernel_1d(win_size, sigma)
+    curr_orig = orig
+    curr_comp = comp
+    ms_ssim_val = 1.0
+
+    for scale_idx in range(num_scales):
+        mu_x = _gaussian_blur_valid(curr_orig, kernel)
+        mu_y = _gaussian_blur_valid(curr_comp, kernel)
+
+        mu_x_sq = mu_x * mu_x
+        mu_y_sq = mu_y * mu_y
+        mu_xy = mu_x * mu_y
+
+        # Clamp local variances at 0.0 to guard against negative floating-point cancellation
+        sigma_x_sq = np.maximum(
+            0.0, _gaussian_blur_valid(curr_orig * curr_orig, kernel) - mu_x_sq
+        )
+        sigma_y_sq = np.maximum(
+            0.0, _gaussian_blur_valid(curr_comp * curr_comp, kernel) - mu_y_sq
+        )
+        sigma_xy = _gaussian_blur_valid(curr_orig * curr_comp, kernel) - mu_xy
+
+        cs_map = (2.0 * sigma_xy + c2) / (sigma_x_sq + sigma_y_sq + c2)
+        cs_val = max(0.0, float(np.mean(cs_map)))
+        weight = float(norm_weights[scale_idx])
+
+        if scale_idx < num_scales - 1:
+            ms_ssim_val *= cs_val**weight
+            curr_orig = _downsample_2x(curr_orig)
+            curr_comp = _downsample_2x(curr_comp)
+        else:
+            l_map = (2.0 * mu_xy + c1) / (mu_x_sq + mu_y_sq + c1)
+            l_val = max(0.0, float(np.mean(l_map)))
+            ms_ssim_val *= (l_val * cs_val) ** weight
+
+    return round(max(0.0, min(1.0, ms_ssim_val)), 4)
 
 
 def calculate_mae(original: np.ndarray, compressed: np.ndarray) -> float:
