@@ -1,9 +1,11 @@
 import unittest
+import warnings
 
 import numpy as np
 import pytest
 
 from metrics import (
+    calculate_bd_psnr,
     calculate_bd_rate,
     calculate_bpp,
     calculate_compression_ratio,
@@ -260,6 +262,135 @@ def test_ms_ssim_validation_errors():
         calculate_ms_ssim(img, img, weights=[0.5, -0.1, 0.5])
     with pytest.raises(ValueError, match="positive sum"):
         calculate_ms_ssim(img, img, weights=[0.0, 0.0])
+
+
+def test_non_finite_image_and_scalar_validation():
+    nan_img = np.array([[float("nan"), 1.0], [2.0, 3.0]], dtype=np.float64)
+    inf_img = np.array([[float("inf"), 1.0], [2.0, 3.0]], dtype=np.float64)
+    clean_img = np.array([[0.0, 1.0], [2.0, 3.0]], dtype=np.float64)
+
+    for bad_img in (nan_img, inf_img):
+        with pytest.raises(ValueError, match="finite values"):
+            calculate_ssim(bad_img, bad_img)
+        with pytest.raises(ValueError, match="finite values"):
+            calculate_psnr(clean_img, bad_img)
+        with pytest.raises(ValueError, match="finite values"):
+            calculate_mae(bad_img, clean_img)
+        with pytest.raises(ValueError, match="finite values"):
+            evaluate_compression_suite(clean_img, bad_img, compressed_bytes=4)
+
+    for bad_max_val in (float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="max_val must be positive"):
+            calculate_psnr(clean_img, clean_img, max_val=bad_max_val)
+
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        calculate_rate_distortion(float("nan"), 1.0)
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        calculate_rate_distortion(0.5, float("inf"))
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        calculate_rate_distortion(0.5, 1.0, lambda_param=float("nan"))
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        calculate_compression_ratio(float("inf"), 10)
+    with pytest.raises(ValueError, match="finite positive integer"):
+        calculate_compression_ratio(100, float("nan"))
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        calculate_bpp(float("nan"), 8, 8)
+
+
+def test_evaluate_compression_suite_dynamic_range_inference_and_override():
+    # Normalized [0, 1] float32 images (MSE = 0.01 -> PSNR = 20.0 dB at max_val=1.0)
+    orig_f = np.zeros((32, 32, 3), dtype=np.float32)
+    comp_f = np.full((32, 32, 3), 0.1, dtype=np.float32)
+    suite_f = evaluate_compression_suite(orig_f, comp_f, compressed_bytes=512)
+    assert suite_f["max_val"] == 1.0
+    assert suite_f["psnr_db"] == pytest.approx(20.0, abs=1e-4)
+    assert suite_f["ssim"] == calculate_ssim(orig_f, comp_f, max_val=1.0)
+    assert suite_f["perceptual_grade"] == "POOR"
+
+    # 16-bit images infer max_val=65535.0
+    orig_u16 = np.full((16, 16), 30000, dtype=np.uint16)
+    comp_u16 = np.full((16, 16), 30100, dtype=np.uint16)
+    suite_u16 = evaluate_compression_suite(orig_u16, comp_u16, compressed_bytes=64)
+    assert suite_u16["max_val"] == 65535.0
+    assert suite_u16["psnr_db"] == calculate_psnr(orig_u16, comp_u16, max_val=65535.0)
+
+    # Float [0, 255] images infer max_val=255.0
+    orig_f255 = np.full((16, 16), 100.0, dtype=np.float32)
+    comp_f255 = np.full((16, 16), 101.0, dtype=np.float32)
+    suite_f255 = evaluate_compression_suite(orig_f255, comp_f255, compressed_bytes=64)
+    assert suite_f255["max_val"] == 255.0
+    assert suite_f255["psnr_db"] == calculate_psnr(orig_f255, comp_f255, max_val=255.0)
+
+    # Explicit max_val overrides inference (e.g. slightly unclipped [0, 1] decoder output)
+    comp_unclipped = np.full((32, 32, 3), 1.02, dtype=np.float32)
+    suite_override = evaluate_compression_suite(
+        orig_f, comp_unclipped, compressed_bytes=512, max_val=1.0
+    )
+    assert suite_override["max_val"] == 1.0
+    assert suite_override["psnr_db"] == calculate_psnr(orig_f, comp_unclipped, max_val=1.0)
+
+    with pytest.raises(ValueError, match="max_val must be positive"):
+        evaluate_compression_suite(orig_f, comp_f, compressed_bytes=512, max_val=0.0)
+
+
+def test_bd_rate_conditioning_and_overflow_guard():
+    # Tightly clustered PSNR values should not emit RankWarning or lose accuracy
+    r1 = [0.1, 0.2, 0.4, 0.8]
+    r2 = [0.08, 0.16, 0.32, 0.64]
+    clustered_psnr = [40.0001, 40.0002, 40.0003, 40.0004]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        bd_rate = calculate_bd_rate(r1, clustered_psnr, r2, clustered_psnr)
+    assert bd_rate == pytest.approx(-20.0, abs=0.01)
+
+    # Pathological cubic overshoot exceeding exp() range raises ValueError cleanly
+    with pytest.raises(ValueError, match="diverged"):
+        calculate_bd_rate(
+            [0.1, 0.2, 0.4, 0.8],
+            [20.0, 30.0, 40.0, 50.0],
+            [1.0, 100.0, 10000.0, 1e6],
+            [20.0, 20.01, 20.02, 50.0],
+        )
+
+
+def test_bd_psnr_calculation_and_validation():
+    rates = [0.1, 0.2, 0.4, 0.8]
+    psnr_base = [28.0, 31.0, 34.0, 37.0]
+    psnr_better = [p + 1.5 for p in psnr_base]
+
+    # Curve 2 is +1.5 dB better across the entire overlapping rate range
+    assert calculate_bd_psnr(rates, psnr_base, rates, psnr_better) == pytest.approx(
+        1.5, abs=1e-4
+    )
+    assert calculate_bd_psnr(rates, psnr_better, rates, psnr_base) == pytest.approx(
+        -1.5, abs=1e-4
+    )
+    assert calculate_bd_psnr(rates, psnr_base, rates, psnr_base) == 0.0
+
+    # Order invariance: reversed/shuffled points give identical result
+    perm = [2, 0, 3, 1]
+    assert calculate_bd_psnr(
+        [rates[i] for i in perm],
+        [psnr_base[i] for i in perm],
+        rates,
+        psnr_better,
+    ) == pytest.approx(1.5, abs=1e-4)
+
+    # Validation errors
+    with pytest.raises(ValueError, match="identical lengths"):
+        calculate_bd_psnr([0.1, 0.2], psnr_base, rates, psnr_better)
+    with pytest.raises(ValueError, match="At least 4"):
+        calculate_bd_psnr([0.1, 0.2, 0.4], [28.0, 31.0, 34.0], rates, psnr_better)
+    with pytest.raises(ValueError, match="1D sequences"):
+        calculate_bd_psnr([[0.1, 0.2], [0.4, 0.8]], [[28.0, 31.0], [34.0, 37.0]], rates, psnr_better)
+    with pytest.raises(ValueError, match="strictly positive"):
+        calculate_bd_psnr([0.0, 0.2, 0.4, 0.8], psnr_base, rates, psnr_better)
+    with pytest.raises(ValueError, match="finite"):
+        calculate_bd_psnr([0.1, 0.2, 0.4, 0.8], [28.0, float("nan"), 34.0, 37.0], rates, psnr_better)
+    with pytest.raises(ValueError, match="distinct rate"):
+        calculate_bd_psnr([0.1, 0.1, 0.4, 0.8], psnr_base, rates, psnr_better)
+    with pytest.raises(ValueError, match="No overlapping rate"):
+        calculate_bd_psnr([0.01, 0.02, 0.04, 0.08], psnr_base, rates, psnr_better)
 
 
 if __name__ == "__main__":

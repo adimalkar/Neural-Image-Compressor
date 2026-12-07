@@ -11,12 +11,45 @@ _DEFAULT_MS_SSIM_WEIGHTS: tuple[float, ...] = (0.0448, 0.2856, 0.3001, 0.2363, 0
 def _validate_image_pair(
     original: np.ndarray, compressed: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Validate an image pair and cast both arrays to float64."""
+    """Validate an image pair, ensure finite values, and cast both arrays to float64."""
     if original.shape != compressed.shape:
         raise ValueError("Original and compressed images must have the same dimensions.")
     if original.size == 0:
         raise ValueError("Input images cannot be empty.")
-    return original.astype(np.float64), compressed.astype(np.float64)
+    orig_float = original.astype(np.float64)
+    comp_float = compressed.astype(np.float64)
+    if not (np.all(np.isfinite(orig_float)) and np.all(np.isfinite(comp_float))):
+        raise ValueError("Input images must contain only finite values.")
+    return orig_float, comp_float
+
+
+def _resolve_max_val(
+    original: np.ndarray,
+    compressed: np.ndarray,
+    orig_float: np.ndarray,
+    comp_float: np.ndarray,
+    max_val: float | None,
+) -> float:
+    """Resolve explicit or inferred pixel dynamic range (max_val) for an image pair."""
+    if max_val is not None:
+        if not math.isfinite(max_val) or max_val <= 0:
+            raise ValueError("max_val must be positive.")
+        return float(max_val)
+
+    if original.dtype == np.uint8 and compressed.dtype == np.uint8:
+        return 255.0
+    if original.dtype == np.uint16 and compressed.dtype == np.uint16:
+        return 65535.0
+
+    min_px = min(float(np.min(orig_float)), float(np.min(comp_float)))
+    max_px = max(float(np.max(orig_float)), float(np.max(comp_float)))
+    if min_px >= 0.0 and max_px <= 1.0:
+        return 1.0
+    if max_px <= 255.0:
+        return 255.0
+    if max_px <= 65535.0:
+        return 65535.0
+    return max_px
 
 
 def _validate_ssim_params(max_val: float, k1: float, k2: float) -> tuple[float, float]:
@@ -72,7 +105,7 @@ def calculate_psnr(
     Returns:
         float: PSNR value in decibels (dB), or float('inf') if images are identical
     """
-    if max_val <= 0:
+    if not math.isfinite(max_val) or max_val <= 0:
         raise ValueError("max_val must be positive.")
 
     orig_float, comp_float = _validate_image_pair(original, compressed)
@@ -101,10 +134,10 @@ def calculate_compression_ratio(
     Returns:
         float: The compression ratio (e.g., 5.0 means the compressed file is 5x smaller)
     """
-    if original_size_bytes < 0:
-        raise ValueError("Original size cannot be negative.")
-    if compressed_size_bytes <= 0:
-        raise ValueError("Compressed size must be a positive integer.")
+    if not math.isfinite(original_size_bytes) or original_size_bytes < 0:
+        raise ValueError("Original size must be finite and non-negative.")
+    if not math.isfinite(compressed_size_bytes) or compressed_size_bytes <= 0:
+        raise ValueError("Compressed size must be a finite positive integer.")
 
     return round(original_size_bytes / compressed_size_bytes, 2)
 
@@ -121,8 +154,8 @@ def calculate_bpp(compressed_size_bytes: int, width: int, height: int) -> float:
     Returns:
         float: BPP value representing bits consumed per pixel
     """
-    if compressed_size_bytes < 0:
-        raise ValueError("Compressed size cannot be negative.")
+    if not math.isfinite(compressed_size_bytes) or compressed_size_bytes < 0:
+        raise ValueError("Compressed size must be finite and non-negative.")
     if width <= 0 or height <= 0:
         raise ValueError("Image dimensions must be positive integers.")
 
@@ -223,8 +256,6 @@ def calculate_ms_ssim(
     orig, comp = _validate_image_pair(original, compressed)
     if orig.ndim not in (2, 3):
         raise ValueError("Input images must be 2D (H, W) or 3D (H, W, C) arrays.")
-    if not (np.all(np.isfinite(orig)) and np.all(np.isfinite(comp))):
-        raise ValueError("Input images must contain only finite values.")
 
     num_scales = len(norm_weights)
     h, w = orig.shape[:2]
@@ -305,38 +336,45 @@ def calculate_rate_distortion(
     Returns:
         float: Combined Rate-Distortion objective value
     """
-    if bpp < 0 or distortion_mse < 0:
-        raise ValueError("Rate (bpp) and distortion (MSE) must be non-negative.")
-    if lambda_param < 0:
-        raise ValueError("Lagrange multiplier lambda_param must be non-negative.")
+    if (
+        not (math.isfinite(bpp) and math.isfinite(distortion_mse))
+        or bpp < 0
+        or distortion_mse < 0
+    ):
+        raise ValueError(
+            "Rate (bpp) and distortion (MSE) must be finite and non-negative."
+        )
+    if not math.isfinite(lambda_param) or lambda_param < 0:
+        raise ValueError(
+            "Lagrange multiplier lambda_param must be finite and non-negative."
+        )
 
     cost = distortion_mse + (lambda_param * bpp)
     return round(float(cost), 6)
 
 
-def calculate_bd_rate(
-    rate1: list[float],
-    psnr1: list[float],
-    rate2: list[float],
-    psnr2: list[float],
+def _bjontegaard_avg_diff(
+    rate1: Sequence[float],
+    psnr1: Sequence[float],
+    rate2: Sequence[float],
+    psnr2: Sequence[float],
+    *,
+    integrate_over_psnr: bool,
 ) -> float:
-    """
-    Calculate Bjontegaard Delta Rate (BD-Rate / BD-BR).
-    Standard ITU-T metric measuring the average percentage bitrate difference between
-    two Rate-Distortion curves for equivalent PSNR objective reconstruction quality.
-    A negative BD-rate indicates that Curve 2 is more efficient (uses less bitrate) than Curve 1.
-    """
-    if len(rate1) != len(psnr1) or len(rate2) != len(psnr2):
+    """Compute the average integrated difference between two cubic-fitted RD curves."""
+    r1 = np.asarray(rate1, dtype=np.float64)
+    r2 = np.asarray(rate2, dtype=np.float64)
+    d1 = np.asarray(psnr1, dtype=np.float64)
+    d2 = np.asarray(psnr2, dtype=np.float64)
+
+    if r1.ndim != 1 or r2.ndim != 1 or d1.ndim != 1 or d2.ndim != 1:
+        raise ValueError("Rate and PSNR inputs must be 1D sequences.")
+    if len(r1) != len(d1) or len(r2) != len(d2):
         raise ValueError("Rate and PSNR arrays must have identical lengths.")
-    if len(rate1) < 4 or len(rate2) < 4:
+    if len(r1) < 4 or len(r2) < 4:
         raise ValueError(
             "At least 4 operational RD points are required for Bjontegaard curve fitting."
         )
-
-    r1 = np.array(rate1, dtype=np.float64)
-    r2 = np.array(rate2, dtype=np.float64)
-    d1 = np.array(psnr1, dtype=np.float64)
-    d2 = np.array(psnr2, dtype=np.float64)
 
     if not (
         np.all(np.isfinite(r1))
@@ -347,42 +385,85 @@ def calculate_bd_rate(
         raise ValueError("Rate and PSNR arrays must contain only finite values.")
     if np.any(r1 <= 0) or np.any(r2 <= 0):
         raise ValueError("Rate values must be strictly positive.")
-    if len(np.unique(d1)) < 4 or len(np.unique(d2)) < 4:
-        raise ValueError(
-            "At least 4 distinct PSNR values per curve are required for cubic fitting."
-        )
 
     # Convert rates to natural log space
     lrate1 = np.log(r1)
     lrate2 = np.log(r2)
 
-    # Fit 3rd-order polynomials: log_rate = f(psnr)
-    p1 = np.polyfit(d1, lrate1, 3)
-    p2 = np.polyfit(d2, lrate2, 3)
+    if integrate_over_psnr:
+        x1, y1, x2, y2 = d1, lrate1, d2, lrate2
+        axis_label = "PSNR"
+    else:
+        x1, y1, x2, y2 = lrate1, d1, lrate2, d2
+        axis_label = "rate"
 
-    # Integration interval: overlap of PSNR ranges
-    min_int = max(float(np.min(d1)), float(np.min(d2)))
-    max_int = min(float(np.max(d1)), float(np.max(d2)))
+    if len(np.unique(x1)) < 4 or len(np.unique(x2)) < 4:
+        raise ValueError(
+            f"At least 4 distinct {axis_label} values per curve are required for cubic fitting."
+        )
+
+    # Integration interval: overlap of independent-axis ranges
+    min_int = max(float(np.min(x1)), float(np.min(x2)))
+    max_int = min(float(np.max(x1)), float(np.max(x2)))
 
     if min_int >= max_int:
         raise ValueError(
-            "No overlapping PSNR range between the two Rate-Distortion curves."
+            f"No overlapping {axis_label} range between the two Rate-Distortion curves."
         )
 
-    # Indefinite integrals of the polynomials
-    p_int1 = np.polyint(p1)
-    p_int2 = np.polyint(p2)
+    # Fit 3rd-order polynomials in domain-normalized coordinates [-1, 1] to avoid
+    # Vandermonde ill-conditioning on tightly clustered RD points.
+    poly_int1 = np.polynomial.Polynomial.fit(x1, y1, 3).integ()
+    poly_int2 = np.polynomial.Polynomial.fit(x2, y2, 3).integ()
 
-    # Definite integral over the shared range
-    int1 = float(np.polyval(p_int1, max_int) - np.polyval(p_int1, min_int))
-    int2 = float(np.polyval(p_int2, max_int) - np.polyval(p_int2, min_int))
+    int1 = float(poly_int1(max_int) - poly_int1(min_int))
+    int2 = float(poly_int2(max_int) - poly_int2(min_int))
 
-    # Average difference in log-rate
-    avg_diff = (int2 - int1) / (max_int - min_int)
+    return (int2 - int1) / (max_int - min_int)
 
-    # Convert difference to percentage BD-Rate savings
-    bd_rate_pct = (math.exp(avg_diff) - 1.0) * 100.0
+
+def calculate_bd_rate(
+    rate1: Sequence[float],
+    psnr1: Sequence[float],
+    rate2: Sequence[float],
+    psnr2: Sequence[float],
+) -> float:
+    """
+    Calculate Bjontegaard Delta Rate (BD-Rate / BD-BR).
+    Standard ITU-T metric measuring the average percentage bitrate difference between
+    two Rate-Distortion curves for equivalent PSNR objective reconstruction quality.
+    A negative BD-rate indicates that Curve 2 is more efficient (uses less bitrate) than Curve 1.
+    """
+    avg_diff = _bjontegaard_avg_diff(
+        rate1, psnr1, rate2, psnr2, integrate_over_psnr=True
+    )
+
+    # Convert difference in log-rate to percentage BD-Rate savings
+    try:
+        bd_rate_pct = (math.exp(avg_diff) - 1.0) * 100.0
+    except OverflowError as exc:
+        raise ValueError(
+            "Fitted Bjontegaard polynomials diverged; BD-Rate cannot be computed."
+        ) from exc
     return round(float(bd_rate_pct), 2)
+
+
+def calculate_bd_psnr(
+    rate1: Sequence[float],
+    psnr1: Sequence[float],
+    rate2: Sequence[float],
+    psnr2: Sequence[float],
+) -> float:
+    """
+    Calculate Bjontegaard Delta PSNR (BD-PSNR) in decibels (dB).
+    Standard ITU-T metric measuring the average PSNR difference between two
+    Rate-Distortion curves at equivalent bitrates. A positive BD-PSNR indicates
+    that Curve 2 achieves higher reconstruction quality than Curve 1.
+    """
+    avg_diff = _bjontegaard_avg_diff(
+        rate1, psnr1, rate2, psnr2, integrate_over_psnr=False
+    )
+    return round(float(avg_diff), 4)
 
 
 def evaluate_compression_suite(
@@ -390,6 +471,7 @@ def evaluate_compression_suite(
     compressed: np.ndarray,
     compressed_bytes: int,
     lambda_param: float = 0.01,
+    max_val: float | None = None,
 ) -> dict[str, Any]:
     """
     Computes a full battery of neural image compression metrics for an image pair.
@@ -398,12 +480,15 @@ def evaluate_compression_suite(
         raise ValueError("Input images must be at least 2-dimensional (H, W[, C]).")
 
     orig_float, comp_float = _validate_image_pair(original, compressed)
+    resolved_max_val = _resolve_max_val(
+        original, compressed, orig_float, comp_float, max_val
+    )
 
     h, w = original.shape[:2]
     orig_bytes = original.nbytes
 
-    psnr_val = calculate_psnr(original, compressed)
-    ssim_val = calculate_ssim(original, compressed)
+    psnr_val = calculate_psnr(original, compressed, max_val=resolved_max_val)
+    ssim_val = calculate_ssim(original, compressed, max_val=resolved_max_val)
     mae_val = calculate_mae(original, compressed)
     bpp_val = calculate_bpp(compressed_bytes, w, h)
     ratio_val = calculate_compression_ratio(orig_bytes, compressed_bytes)
@@ -431,4 +516,5 @@ def evaluate_compression_suite(
         "rd_cost": rd_cost,
         "perceptual_grade": grade,
         "resolution": f"{w}x{h}",
+        "max_val": resolved_max_val,
     }
