@@ -8,14 +8,25 @@ from numpy.lib.stride_tricks import sliding_window_view
 _DEFAULT_MS_SSIM_WEIGHTS: tuple[float, ...] = (0.0448, 0.2856, 0.3001, 0.2363, 0.1333)
 
 
+def _is_finite_real(value: Any) -> bool:
+    """Return True if value is a finite real scalar (excluding bool)."""
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float, np.integer, np.floating))
+        and math.isfinite(float(value))
+    )
+
+
 def _validate_image_pair(
     original: np.ndarray, compressed: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Validate an image pair, ensure finite values, and cast both arrays to float64."""
+    """Validate an image pair, ensure finite real values, and cast both arrays to float64."""
     if original.shape != compressed.shape:
         raise ValueError("Original and compressed images must have the same dimensions.")
     if original.size == 0:
         raise ValueError("Input images cannot be empty.")
+    if np.iscomplexobj(original) or np.iscomplexobj(compressed):
+        raise ValueError("Input images must contain real-valued numeric data.")
     orig_float = original.astype(np.float64)
     comp_float = compressed.astype(np.float64)
     if not (np.all(np.isfinite(orig_float)) and np.all(np.isfinite(comp_float))):
@@ -32,7 +43,7 @@ def _resolve_max_val(
 ) -> float:
     """Resolve explicit or inferred pixel dynamic range (max_val) for an image pair."""
     if max_val is not None:
-        if not math.isfinite(max_val) or max_val <= 0:
+        if not _is_finite_real(max_val) or float(max_val) <= 0:
             raise ValueError("max_val must be positive.")
         return float(max_val)
 
@@ -52,13 +63,38 @@ def _resolve_max_val(
     return max_px
 
 
-def _validate_ssim_params(max_val: float, k1: float, k2: float) -> tuple[float, float]:
-    """Validate SSIM range/stability parameters and return (c1, c2)."""
-    if not math.isfinite(max_val) or max_val <= 0:
+def _validate_ssim_params(max_val: float, k1: float, k2: float) -> tuple[float, float, float]:
+    """Validate SSIM range/stability parameters and return (max_val, k1, k2) as floats."""
+    if not _is_finite_real(max_val) or float(max_val) <= 0:
         raise ValueError("max_val must be positive.")
-    if not (math.isfinite(k1) and math.isfinite(k2)) or k1 <= 0 or k2 <= 0:
+    if (
+        not (_is_finite_real(k1) and _is_finite_real(k2))
+        or float(k1) <= 0
+        or float(k2) <= 0
+    ):
         raise ValueError("Stability constants k1 and k2 must be positive.")
-    return (k1 * max_val) ** 2, (k2 * max_val) ** 2
+    return float(max_val), float(k1), float(k2)
+
+
+def _scale_for_ssim(
+    orig: np.ndarray,
+    comp: np.ndarray,
+    max_val: float,
+    k1: float,
+    k2: float,
+) -> tuple[np.ndarray, np.ndarray, float, float]:
+    """Rescale large-magnitude inputs to avoid float64 overflow when squaring."""
+    max_abs = max(float(np.max(np.abs(orig))), float(np.max(np.abs(comp))))
+    scale = max(max_abs, k1 * max_val, k2 * max_val)
+    if scale > 1e150:
+        scaled_max_val = max_val / scale
+        return (
+            orig / scale,
+            comp / scale,
+            (k1 * scaled_max_val) ** 2,
+            (k2 * scaled_max_val) ** 2,
+        )
+    return orig, comp, (k1 * max_val) ** 2, (k2 * max_val) ** 2
 
 
 def _gaussian_kernel_1d(win_size: int, sigma: float) -> np.ndarray:
@@ -105,10 +141,25 @@ def calculate_psnr(
     Returns:
         float: PSNR value in decibels (dB), or float('inf') if images are identical
     """
-    if not math.isfinite(max_val) or max_val <= 0:
+    if not _is_finite_real(max_val) or float(max_val) <= 0:
         raise ValueError("max_val must be positive.")
 
     orig_float, comp_float = _validate_image_pair(original, compressed)
+    max_val_f = float(max_val)
+
+    # Rescale extreme magnitudes before squaring to prevent float64 overflow in MSE.
+    scale = max(float(np.max(np.abs(orig_float))), float(np.max(np.abs(comp_float))))
+    if scale == 0.0:
+        return float("inf")
+    if scale > 1e150:
+        scaled_diff = (orig_float / scale) - (comp_float / scale)
+        scaled_mse = float(np.mean(scaled_diff * scaled_diff))
+        if scaled_mse == 0.0:
+            return float("inf")
+        psnr = 20.0 * (
+            math.log10(max_val_f) - math.log10(scale) - 0.5 * math.log10(scaled_mse)
+        )
+        return round(psnr, 4)
 
     # Calculate Mean Squared Error (MSE)
     mse = float(np.mean((orig_float - comp_float) ** 2))
@@ -117,7 +168,7 @@ def calculate_psnr(
     if mse == 0.0:
         return float("inf")
 
-    psnr = 20.0 * math.log10(max_val / math.sqrt(mse))
+    psnr = 20.0 * math.log10(max_val_f / math.sqrt(mse))
     return round(psnr, 4)
 
 
@@ -134,9 +185,9 @@ def calculate_compression_ratio(
     Returns:
         float: The compression ratio (e.g., 5.0 means the compressed file is 5x smaller)
     """
-    if not math.isfinite(original_size_bytes) or original_size_bytes < 0:
+    if not _is_finite_real(original_size_bytes) or original_size_bytes < 0:
         raise ValueError("Original size must be finite and non-negative.")
-    if not math.isfinite(compressed_size_bytes) or compressed_size_bytes <= 0:
+    if not _is_finite_real(compressed_size_bytes) or compressed_size_bytes <= 0:
         raise ValueError("Compressed size must be a finite positive integer.")
 
     return round(original_size_bytes / compressed_size_bytes, 2)
@@ -154,12 +205,19 @@ def calculate_bpp(compressed_size_bytes: int, width: int, height: int) -> float:
     Returns:
         float: BPP value representing bits consumed per pixel
     """
-    if not math.isfinite(compressed_size_bytes) or compressed_size_bytes < 0:
+    if not _is_finite_real(compressed_size_bytes) or compressed_size_bytes < 0:
         raise ValueError("Compressed size must be finite and non-negative.")
-    if width <= 0 or height <= 0:
+    if (
+        isinstance(width, bool)
+        or not isinstance(width, (int, np.integer))
+        or isinstance(height, bool)
+        or not isinstance(height, (int, np.integer))
+        or width <= 0
+        or height <= 0
+    ):
         raise ValueError("Image dimensions must be positive integers.")
 
-    num_pixels = width * height
+    num_pixels = int(width) * int(height)
     bpp = (compressed_size_bytes * 8.0) / num_pixels
     return round(bpp, 4)
 
@@ -185,9 +243,10 @@ def calculate_ssim(
     Returns:
         float: SSIM index ranging from -1 to 1 (1 indicates perfect structural match)
     """
-    c1, c2 = _validate_ssim_params(max_val, k1, k2)
+    max_val_f, k1_f, k2_f = _validate_ssim_params(max_val, k1, k2)
 
     orig, comp = _validate_image_pair(original, compressed)
+    orig, comp, c1, c2 = _scale_for_ssim(orig, comp, max_val_f, k1_f, k2_f)
 
     mu_x = float(np.mean(orig))
     mu_y = float(np.mean(comp))
@@ -198,10 +257,13 @@ def calculate_ssim(
     sigma_y_sq = float(np.var(comp))
     sigma_xy = float(np.mean((orig - mu_x) * (comp - mu_y)))
 
-    numerator = (2.0 * mu_x * mu_y + c1) * (2.0 * sigma_xy + c2)
-    denominator = (mu_x**2 + mu_y**2 + c1) * (sigma_x_sq + sigma_y_sq + c2)
+    l_denom = mu_x * mu_x + mu_y * mu_y + c1
+    l_term = 1.0 if l_denom == 0.0 else (2.0 * mu_x * mu_y + c1) / l_denom
 
-    ssim = max(-1.0, min(1.0, numerator / denominator))
+    cs_denom = sigma_x_sq + sigma_y_sq + c2
+    cs_term = 1.0 if cs_denom == 0.0 else (2.0 * sigma_xy + c2) / cs_denom
+
+    ssim = max(-1.0, min(1.0, l_term * cs_term))
     return round(ssim, 4)
 
 
@@ -237,11 +299,17 @@ def calculate_ms_ssim(
     Returns:
         float: MS-SSIM score in [0.0, 1.0] (1.0 indicates identical structure).
     """
-    c1, c2 = _validate_ssim_params(max_val, k1, k2)
+    max_val_f, k1_f, k2_f = _validate_ssim_params(max_val, k1, k2)
 
-    if isinstance(win_size, bool) or not isinstance(win_size, int) or win_size < 3 or win_size % 2 == 0:
+    if (
+        isinstance(win_size, bool)
+        or not isinstance(win_size, (int, np.integer))
+        or win_size < 3
+        or win_size % 2 == 0
+    ):
         raise ValueError("win_size must be an odd integer >= 3.")
-    if not math.isfinite(sigma) or sigma <= 0:
+    win_size_int = int(win_size)
+    if not _is_finite_real(sigma) or float(sigma) <= 0:
         raise ValueError("sigma must be positive.")
 
     w_arr = np.asarray(weights, dtype=np.float64)
@@ -259,37 +327,43 @@ def calculate_ms_ssim(
 
     num_scales = len(norm_weights)
     h, w = orig.shape[:2]
-    min_required = win_size * (2 ** (num_scales - 1))
+    min_required = win_size_int * (2 ** (num_scales - 1))
     if h < min_required or w < min_required:
         raise ValueError(
             f"Image spatial dimensions ({h}x{w}) must be at least "
             f"{min_required}x{min_required} for {num_scales} scales "
-            f"with win_size={win_size}."
+            f"with win_size={win_size_int}."
         )
 
-    kernel = _gaussian_kernel_1d(win_size, sigma)
-    curr_orig = orig
-    curr_comp = comp
+    curr_orig, curr_comp, c1, c2 = _scale_for_ssim(orig, comp, max_val_f, k1_f, k2_f)
+    kernel = _gaussian_kernel_1d(win_size_int, float(sigma))
     ms_ssim_val = 1.0
 
     for scale_idx in range(num_scales):
-        mu_x = _gaussian_blur_valid(curr_orig, kernel)
-        mu_y = _gaussian_blur_valid(curr_comp, kernel)
+        # Center per channel before computing second moments to avoid catastrophic cancellation
+        # on images with large DC offsets relative to local contrast.
+        mean_orig = np.mean(curr_orig, axis=(0, 1), keepdims=True)
+        mean_comp = np.mean(curr_comp, axis=(0, 1), keepdims=True)
+        orig_c = curr_orig - mean_orig
+        comp_c = curr_comp - mean_comp
 
-        mu_x_sq = mu_x * mu_x
-        mu_y_sq = mu_y * mu_y
-        mu_xy = mu_x * mu_y
+        mu_x_c = _gaussian_blur_valid(orig_c, kernel)
+        mu_y_c = _gaussian_blur_valid(comp_c, kernel)
 
-        # Clamp local variances at 0.0 to guard against negative floating-point cancellation
+        # Clamp local variances at 0.0 and enforce Cauchy-Schwarz on covariance so
+        # floating-point cancellation never breaks |cs_map| <= 1 or identity cs_map == 1.
         sigma_x_sq = np.maximum(
-            0.0, _gaussian_blur_valid(curr_orig * curr_orig, kernel) - mu_x_sq
+            0.0, _gaussian_blur_valid(orig_c * orig_c, kernel) - mu_x_c * mu_x_c
         )
         sigma_y_sq = np.maximum(
-            0.0, _gaussian_blur_valid(curr_comp * curr_comp, kernel) - mu_y_sq
+            0.0, _gaussian_blur_valid(comp_c * comp_c, kernel) - mu_y_c * mu_y_c
         )
-        sigma_xy = _gaussian_blur_valid(curr_orig * curr_comp, kernel) - mu_xy
+        sigma_xy = _gaussian_blur_valid(orig_c * comp_c, kernel) - mu_x_c * mu_y_c
+        max_cov = np.sqrt(sigma_x_sq * sigma_y_sq)
+        sigma_xy = np.clip(sigma_xy, -max_cov, max_cov)
 
-        cs_map = (2.0 * sigma_xy + c2) / (sigma_x_sq + sigma_y_sq + c2)
+        cs_denom = sigma_x_sq + sigma_y_sq + c2
+        cs_map = np.where(cs_denom == 0.0, 1.0, (2.0 * sigma_xy + c2) / cs_denom)
         cs_val = max(0.0, float(np.mean(cs_map)))
         weight = float(norm_weights[scale_idx])
 
@@ -298,7 +372,10 @@ def calculate_ms_ssim(
             curr_orig = _downsample_2x(curr_orig)
             curr_comp = _downsample_2x(curr_comp)
         else:
-            l_map = (2.0 * mu_xy + c1) / (mu_x_sq + mu_y_sq + c1)
+            mu_x = mu_x_c + mean_orig
+            mu_y = mu_y_c + mean_comp
+            l_denom = mu_x * mu_x + mu_y * mu_y + c1
+            l_map = np.where(l_denom == 0.0, 1.0, (2.0 * mu_x * mu_y + c1) / l_denom)
             l_val = max(0.0, float(np.mean(l_map)))
             ms_ssim_val *= (l_val * cs_val) ** weight
 
@@ -337,14 +414,14 @@ def calculate_rate_distortion(
         float: Combined Rate-Distortion objective value
     """
     if (
-        not (math.isfinite(bpp) and math.isfinite(distortion_mse))
+        not (_is_finite_real(bpp) and _is_finite_real(distortion_mse))
         or bpp < 0
         or distortion_mse < 0
     ):
         raise ValueError(
             "Rate (bpp) and distortion (MSE) must be finite and non-negative."
         )
-    if not math.isfinite(lambda_param) or lambda_param < 0:
+    if not _is_finite_real(lambda_param) or lambda_param < 0:
         raise ValueError(
             "Lagrange multiplier lambda_param must be finite and non-negative."
         )
@@ -418,8 +495,12 @@ def _bjontegaard_avg_diff(
 
     int1 = float(poly_int1(max_int) - poly_int1(min_int))
     int2 = float(poly_int2(max_int) - poly_int2(min_int))
-
-    return (int2 - int1) / (max_int - min_int)
+    avg_diff = (int2 - int1) / (max_int - min_int)
+    if not math.isfinite(avg_diff):
+        raise ValueError(
+            "Fitted Bjontegaard polynomials diverged; curve difference cannot be computed."
+        )
+    return avg_diff
 
 
 def calculate_bd_rate(
@@ -476,10 +557,12 @@ def evaluate_compression_suite(
     """
     Computes a full battery of neural image compression metrics for an image pair.
     """
-    if original.ndim < 2:
-        raise ValueError("Input images must be at least 2-dimensional (H, W[, C]).")
-
     orig_float, comp_float = _validate_image_pair(original, compressed)
+    if original.ndim not in (2, 3):
+        raise ValueError(
+            "Input images must be 2-dimensional (H, W) or 3-dimensional (H, W, C) arrays."
+        )
+
     resolved_max_val = _resolve_max_val(
         original, compressed, orig_float, comp_float, max_val
     )

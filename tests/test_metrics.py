@@ -393,5 +393,89 @@ def test_bd_psnr_calculation_and_validation():
         calculate_bd_psnr([0.01, 0.02, 0.04, 0.08], psnr_base, rates, psnr_better)
 
 
+def test_ms_ssim_large_dc_offset_and_extreme_magnitude_stability():
+    rng = np.random.default_rng(1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        # Large DC offset relative to contrast previously caused catastrophic cancellation (< 1.0)
+        base_2d = 1e6 + rng.normal(0.0, 1e-3, size=(176, 176))
+        assert calculate_ms_ssim(base_2d, base_2d, max_val=1.0) == 1.0
+
+        # Per-channel large DC offsets on 3D RGB images
+        offsets = np.array([1e6, -1e6, 5e5], dtype=np.float64)
+        base_3d = offsets + rng.normal(0.0, 1e-3, size=(176, 176, 3))
+        assert calculate_ms_ssim(base_3d, base_3d, max_val=1.0) == 1.0
+
+        # Extreme magnitudes near squaring overflow threshold must not overflow to 0.0/NaN
+        extreme = np.full((176, 176), 1e155, dtype=np.float64)
+        assert calculate_ms_ssim(extreme, extreme, max_val=1e155) == 1.0
+
+
+def test_psnr_and_ssim_extreme_magnitude_overflow_safety():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        pos = np.full((4, 4), 1e200, dtype=np.float64)
+        neg = np.full((4, 4), -1e200, dtype=np.float64)
+
+        assert calculate_psnr(pos, pos, max_val=1e200) == float("inf")
+        assert calculate_psnr(pos, neg, max_val=1e200) == pytest.approx(-6.0206, abs=1e-4)
+
+        assert calculate_ssim(pos, pos, max_val=1e200) == 1.0
+        assert calculate_ssim(pos, neg, max_val=1e200) == pytest.approx(-0.9999, abs=1e-4)
+
+        zero_mean = np.array([[1e200, -1e200], [1e200, -1e200]], dtype=np.float64)
+        assert calculate_ssim(zero_mean, zero_mean, max_val=1.0) == 1.0
+        assert calculate_ssim(zero_mean, -zero_mean, max_val=1.0) == -1.0
+
+
+def test_strict_scalar_dimension_and_dtype_validation():
+    img_2d = np.ones((176, 176), dtype=np.uint8)
+    img_4d = np.ones((1, 16, 16, 3), dtype=np.uint8)
+
+    # calculate_bpp must reject non-integer, non-finite, and boolean dimensions
+    for bad_dim in (float("nan"), float("inf"), 64.5, True):
+        with pytest.raises(ValueError, match="positive integers"):
+            calculate_bpp(100, bad_dim, 64)
+        with pytest.raises(ValueError, match="positive integers"):
+            calculate_bpp(100, 64, bad_dim)
+
+    # NumPy integer types are valid integer dimensions and window sizes
+    assert calculate_bpp(128, np.int64(16), np.int64(16)) == 4.0
+    assert calculate_ms_ssim(img_2d, img_2d, win_size=np.int64(11)) == 1.0
+
+    # Booleans must be rejected for numeric scalar parameters
+    with pytest.raises(ValueError, match="max_val"):
+        calculate_psnr(img_2d, img_2d, max_val=True)
+    with pytest.raises(ValueError, match="max_val"):
+        calculate_ssim(img_2d, img_2d, max_val=True)
+    with pytest.raises(ValueError, match="k1 and k2"):
+        calculate_ssim(img_2d, img_2d, k1=True)
+    with pytest.raises(ValueError, match="sigma must be positive"):
+        calculate_ms_ssim(img_2d, img_2d, sigma=True)
+    with pytest.raises(ValueError, match="non-negative"):
+        calculate_rate_distortion(True, 1.0)
+    with pytest.raises(ValueError, match="non-negative"):
+        calculate_rate_distortion(0.5, 1.0, lambda_param=True)
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        calculate_compression_ratio(True, 10)
+    with pytest.raises(ValueError, match="finite positive integer"):
+        calculate_compression_ratio(100, True)
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        calculate_bpp(True, 16, 16)
+
+    # Complex arrays must be rejected rather than silently dropping imaginary components
+    complex_img = np.ones((4, 4), dtype=np.complex128)
+    with pytest.raises(ValueError, match="real-valued"):
+        calculate_psnr(complex_img, complex_img + 2j)
+    with pytest.raises(ValueError, match="real-valued"):
+        calculate_ssim(complex_img, complex_img + 2j)
+    with pytest.raises(ValueError, match="real-valued"):
+        calculate_mae(complex_img, complex_img + 2j)
+
+    # evaluate_compression_suite must reject 4D batch arrays
+    with pytest.raises(ValueError, match="2-dimensional"):
+        evaluate_compression_suite(img_4d, img_4d, compressed_bytes=16)
+
+
 if __name__ == "__main__":
     unittest.main()
