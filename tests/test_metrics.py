@@ -477,5 +477,119 @@ def test_strict_scalar_dimension_and_dtype_validation():
         evaluate_compression_suite(img_4d, img_4d, compressed_bytes=16)
 
 
+def test_tiny_magnitude_underflow_safety():
+    rng = np.random.default_rng(123)
+    base = rng.uniform(0.0, 1.0, size=(176, 176))
+    noisy = np.clip(base + rng.normal(0.0, 0.15, size=base.shape), 0.0, 1.0)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        # PSNR with subnormal-squared differences must not underflow to inf
+        a_const = np.full((4, 4), 1e-200, dtype=np.float64)
+        b_const = np.full((4, 4), 0.5e-200, dtype=np.float64)
+        assert calculate_psnr(a_const, b_const, max_val=1e-200) == pytest.approx(
+            6.0206, abs=1e-4
+        )
+        assert calculate_psnr(a_const, np.zeros_like(a_const), max_val=1.0) == pytest.approx(
+            4000.0, abs=1e-4
+        )
+
+        # SSIM and MS-SSIM must be scale-invariant at 1e-200 with no divide warnings
+        assert calculate_ssim(a_const, b_const, max_val=1e-200) == pytest.approx(
+            0.8, abs=1e-4
+        )
+        assert calculate_ssim(
+            base * 1e-200, noisy * 1e-200, max_val=1e-200
+        ) == calculate_ssim(base, noisy, max_val=1.0)
+        assert calculate_ms_ssim(
+            base * 1e-200, noisy * 1e-200, max_val=1e-200
+        ) == calculate_ms_ssim(base, noisy, max_val=1.0)
+
+        # Identical all-zero images remain 1.0 with no warnings
+        zeros = np.zeros((176, 176), dtype=np.float64)
+        assert calculate_ssim(zeros, zeros, max_val=1e-200) == 1.0
+        assert calculate_ms_ssim(zeros, zeros, max_val=1e-200) == 1.0
+
+
+def test_ms_ssim_and_ssim_extreme_parameter_stability():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        # Non-constant image at scale=1e150 previously overflowed sigma_x_sq * sigma_y_sq
+        stripes = np.ones((176, 176), dtype=np.float64) * 1e150
+        stripes[:, :88] = -1e150
+        assert calculate_ms_ssim(stripes, stripes, max_val=1e150) == 1.0
+        assert calculate_ms_ssim(stripes, -stripes, max_val=1e150) == 0.0
+
+        # Mixed k1*max_val overflow must not corrupt cs_term or emit divide warnings
+        a = np.array([[0.0, 1e200], [0.0, 1e200]], dtype=np.float64)
+        b = np.array([[1e200, 0.0], [1e200, 0.0]], dtype=np.float64)
+        assert calculate_ssim(a, b, k1=1e200, k2=0.03, max_val=1e200) == pytest.approx(
+            (-0.5 + 0.0009) / (0.5 + 0.0009), abs=1e-4
+        )
+        big_a = np.tile(a, (88, 88))
+        big_b = np.tile(b, (88, 88))
+        assert calculate_ms_ssim(big_a, big_b, k1=1e200, k2=0.03, max_val=1e200) == 0.0
+        assert calculate_ms_ssim(big_a, big_a, k1=1e200, k2=0.03, max_val=1e200) == 1.0
+
+        # Very small sigma previously caused 0/0 NaN in Gaussian kernel (returning 0.0)
+        assert calculate_ms_ssim(big_a, big_a, max_val=1e200, sigma=1e-200) == 1.0
+        assert calculate_ms_ssim(big_a, big_a, max_val=1e200, sigma=1e308) == 1.0
+
+
+def test_strict_sequence_and_large_int_validation():
+    r_ok = [0.1, 0.2, 0.4, 0.8]
+    p_ok = [28.0, 31.0, 34.0, 37.0]
+    img = np.ones((176, 176), dtype=np.uint8)
+
+    # Oversized Python int must raise ValueError instead of OverflowError
+    with pytest.raises(ValueError, match="max_val"):
+        calculate_psnr(img, img, max_val=10**400)
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        calculate_bpp(10**400, 16, 16)
+
+    # np.bool_ must be rejected as a scalar parameter
+    with pytest.raises(ValueError, match="max_val"):
+        calculate_psnr(img, img, max_val=np.bool_(True))
+
+    # BD-Rate and BD-PSNR must reject bool, mixed bool, complex, and string sequences
+    bad_sequences = [
+        [True, False, True, True],
+        [True, 0.2, 0.4, 0.8],
+        [0.1 + 0j, 0.2, 0.4, 0.8],
+        ["0.1", "0.2", "0.4", "0.8"],
+        np.array([True, True, False, True]),
+        np.array([0.1, 0.2, 0.4, 0.8], dtype=np.complex128),
+        "0.12",
+    ]
+    for bad in bad_sequences:
+        with pytest.raises(ValueError):
+            calculate_bd_rate(bad, p_ok, r_ok, p_ok)
+        with pytest.raises(ValueError):
+            calculate_bd_psnr(r_ok, bad, r_ok, p_ok)
+
+    # MS-SSIM weights must reject bool, mixed bool, complex, and string sequences
+    for bad_w in (
+        [True, False],
+        [True, 0.5],
+        [0.5 + 1j, 0.5],
+        ["0.5", "0.5"],
+        np.array([True, True]),
+        np.array([0.5, 0.5], dtype=np.complex128),
+        "12",
+    ):
+        with pytest.raises(ValueError):
+            calculate_ms_ssim(img, img, weights=bad_w)
+
+
+def test_evaluate_compression_suite_unrounded_bpp_in_rd_cost():
+    # 1 byte on 1000x1000 image -> true bpp = 8e-6 (rounds to 0.0 at 4 decimals)
+    orig = np.zeros((1000, 1000), dtype=np.uint8)
+    suite = evaluate_compression_suite(orig, orig, compressed_bytes=1, lambda_param=1.0)
+    assert suite["bpp"] == 0.0
+    assert suite["rd_cost"] == pytest.approx(8e-6, abs=1e-7)
+
+
 if __name__ == "__main__":
     unittest.main()
