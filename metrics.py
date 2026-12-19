@@ -8,13 +8,45 @@ from numpy.lib.stride_tricks import sliding_window_view
 _DEFAULT_MS_SSIM_WEIGHTS: tuple[float, ...] = (0.0448, 0.2856, 0.3001, 0.2363, 0.1333)
 
 
+def _is_real_scalar(value: Any) -> bool:
+    """Return True if value is a real numeric scalar (excluding bool)."""
+    return not isinstance(value, (bool, np.bool_)) and isinstance(
+        value, (int, float, np.integer, np.floating)
+    )
+
+
 def _is_finite_real(value: Any) -> bool:
     """Return True if value is a finite real scalar (excluding bool)."""
-    return (
-        not isinstance(value, bool)
-        and isinstance(value, (int, float, np.integer, np.floating))
-        and math.isfinite(float(value))
-    )
+    if not _is_real_scalar(value):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
+def _as_real_1d_array(
+    values: Sequence[float] | np.ndarray,
+    *,
+    ndim_error: str,
+    type_error: str,
+) -> np.ndarray:
+    """Validate and convert a 1D sequence/array of real numeric values to float64."""
+    if isinstance(values, (str, bytes)):
+        raise ValueError(type_error)  # noqa: TRY004
+    if isinstance(values, np.ndarray):
+        if values.ndim != 1:
+            raise ValueError(ndim_error)
+        if values.dtype.kind not in ("i", "u", "f"):
+            raise ValueError(type_error)
+        return values.astype(np.float64, copy=False)
+
+    raw = np.asarray(values, dtype=object)
+    if raw.ndim != 1:
+        raise ValueError(ndim_error)
+    if not all(_is_real_scalar(item) for item in raw):
+        raise ValueError(type_error)
+    return raw.astype(np.float64)
 
 
 def _validate_image_pair(
@@ -76,31 +108,56 @@ def _validate_ssim_params(max_val: float, k1: float, k2: float) -> tuple[float, 
     return float(max_val), float(k1), float(k2)
 
 
+def _scaled_stability_constant(max_abs: float, max_val: float, k: float) -> float | None:
+    """Return ((k * max_val) / max_abs) ** 2, or None if it dominates normalized inputs."""
+    log_root = math.log(k) + math.log(max_val) - math.log(max_abs)
+    if log_root > 150.0 * math.log(10.0):
+        return None
+    if log_root < -150.0 * math.log(10.0):
+        return 0.0
+    root = math.exp(log_root)
+    return root * root
+
+
 def _scale_for_ssim(
     orig: np.ndarray,
     comp: np.ndarray,
     max_val: float,
     k1: float,
     k2: float,
-) -> tuple[np.ndarray, np.ndarray, float, float]:
-    """Rescale large-magnitude inputs to avoid float64 overflow when squaring."""
+) -> tuple[np.ndarray, np.ndarray, float | None, float | None]:
+    """Rescale extreme-magnitude inputs to avoid float64 overflow/underflow when squaring."""
     max_abs = max(float(np.max(np.abs(orig))), float(np.max(np.abs(comp))))
-    scale = max(max_abs, k1 * max_val, k2 * max_val)
-    if scale > 1e150:
-        scaled_max_val = max_val / scale
+    if max_abs == 0.0:
+        return orig, comp, None, None
+
+    k1_l = k1 * max_val
+    k2_l = k2 * max_val
+    needs_scaling = (
+        not (math.isfinite(k1_l) and math.isfinite(k2_l))
+        or max_abs > 1e150
+        or max_abs < 1e-140
+        or k1_l > 1e150
+        or k2_l > 1e150
+        or k1_l < 1e-140
+        or k2_l < 1e-140
+    )
+    if needs_scaling:
         return (
-            orig / scale,
-            comp / scale,
-            (k1 * scaled_max_val) ** 2,
-            (k2 * scaled_max_val) ** 2,
+            orig / max_abs,
+            comp / max_abs,
+            _scaled_stability_constant(max_abs, max_val, k1),
+            _scaled_stability_constant(max_abs, max_val, k2),
         )
-    return orig, comp, (k1 * max_val) ** 2, (k2 * max_val) ** 2
+    return orig, comp, k1_l * k1_l, k2_l * k2_l
 
 
 def _gaussian_kernel_1d(win_size: int, sigma: float) -> np.ndarray:
     """Create a normalized 1D Gaussian kernel of length win_size."""
     coords = np.arange(win_size, dtype=np.float64) - (win_size - 1) / 2.0
-    kernel = np.exp(-(coords**2) / (2.0 * sigma**2))
+    with np.errstate(over="ignore"):
+        scaled = coords / sigma
+        kernel = np.exp(-0.5 * (scaled * scaled))
     return kernel / np.sum(kernel)
 
 
@@ -147,11 +204,11 @@ def calculate_psnr(
     orig_float, comp_float = _validate_image_pair(original, compressed)
     max_val_f = float(max_val)
 
-    # Rescale extreme magnitudes before squaring to prevent float64 overflow in MSE.
+    # Rescale extreme magnitudes before squaring to prevent float64 overflow/underflow in MSE.
     scale = max(float(np.max(np.abs(orig_float))), float(np.max(np.abs(comp_float))))
     if scale == 0.0:
         return float("inf")
-    if scale > 1e150:
+    if scale > 1e150 or scale < 1e-140:
         scaled_diff = (orig_float / scale) - (comp_float / scale)
         scaled_mse = float(np.mean(scaled_diff * scaled_diff))
         if scaled_mse == 0.0:
@@ -257,11 +314,17 @@ def calculate_ssim(
     sigma_y_sq = float(np.var(comp))
     sigma_xy = float(np.mean((orig - mu_x) * (comp - mu_y)))
 
-    l_denom = mu_x * mu_x + mu_y * mu_y + c1
-    l_term = 1.0 if l_denom == 0.0 else (2.0 * mu_x * mu_y + c1) / l_denom
+    if c1 is None:
+        l_term = 1.0
+    else:
+        l_denom = mu_x * mu_x + mu_y * mu_y + c1
+        l_term = 1.0 if l_denom == 0.0 else (2.0 * mu_x * mu_y + c1) / l_denom
 
-    cs_denom = sigma_x_sq + sigma_y_sq + c2
-    cs_term = 1.0 if cs_denom == 0.0 else (2.0 * sigma_xy + c2) / cs_denom
+    if c2 is None:
+        cs_term = 1.0
+    else:
+        cs_denom = sigma_x_sq + sigma_y_sq + c2
+        cs_term = 1.0 if cs_denom == 0.0 else (2.0 * sigma_xy + c2) / cs_denom
 
     ssim = max(-1.0, min(1.0, l_term * cs_term))
     return round(ssim, 4)
@@ -312,8 +375,12 @@ def calculate_ms_ssim(
     if not _is_finite_real(sigma) or float(sigma) <= 0:
         raise ValueError("sigma must be positive.")
 
-    w_arr = np.asarray(weights, dtype=np.float64)
-    if w_arr.ndim != 1 or w_arr.size == 0:
+    w_arr = _as_real_1d_array(
+        weights,
+        ndim_error="weights must be a non-empty 1D sequence.",
+        type_error="weights must contain finite non-negative values with a positive sum.",
+    )
+    if w_arr.size == 0:
         raise ValueError("weights must be a non-empty 1D sequence.")
     if not np.all(np.isfinite(w_arr)) or np.any(w_arr < 0) or np.sum(w_arr) <= 0:
         raise ValueError(
@@ -359,12 +426,20 @@ def calculate_ms_ssim(
             0.0, _gaussian_blur_valid(comp_c * comp_c, kernel) - mu_y_c * mu_y_c
         )
         sigma_xy = _gaussian_blur_valid(orig_c * comp_c, kernel) - mu_x_c * mu_y_c
-        max_cov = np.sqrt(sigma_x_sq * sigma_y_sq)
+        max_cov = np.sqrt(sigma_x_sq) * np.sqrt(sigma_y_sq)
         sigma_xy = np.clip(sigma_xy, -max_cov, max_cov)
 
-        cs_denom = sigma_x_sq + sigma_y_sq + c2
-        cs_map = np.where(cs_denom == 0.0, 1.0, (2.0 * sigma_xy + c2) / cs_denom)
-        cs_val = max(0.0, float(np.mean(cs_map)))
+        if c2 is None:
+            cs_val = 1.0
+        else:
+            cs_denom = sigma_x_sq + sigma_y_sq + c2
+            cs_map = np.divide(
+                2.0 * sigma_xy + c2,
+                cs_denom,
+                out=np.ones_like(cs_denom),
+                where=cs_denom != 0.0,
+            )
+            cs_val = max(0.0, float(np.mean(cs_map)))
         weight = float(norm_weights[scale_idx])
 
         if scale_idx < num_scales - 1:
@@ -372,11 +447,19 @@ def calculate_ms_ssim(
             curr_orig = _downsample_2x(curr_orig)
             curr_comp = _downsample_2x(curr_comp)
         else:
-            mu_x = mu_x_c + mean_orig
-            mu_y = mu_y_c + mean_comp
-            l_denom = mu_x * mu_x + mu_y * mu_y + c1
-            l_map = np.where(l_denom == 0.0, 1.0, (2.0 * mu_x * mu_y + c1) / l_denom)
-            l_val = max(0.0, float(np.mean(l_map)))
+            if c1 is None:
+                l_val = 1.0
+            else:
+                mu_x = mu_x_c + mean_orig
+                mu_y = mu_y_c + mean_comp
+                l_denom = mu_x * mu_x + mu_y * mu_y + c1
+                l_map = np.divide(
+                    2.0 * mu_x * mu_y + c1,
+                    l_denom,
+                    out=np.ones_like(l_denom),
+                    where=l_denom != 0.0,
+                )
+                l_val = max(0.0, float(np.mean(l_map)))
             ms_ssim_val *= (l_val * cs_val) ** weight
 
     return round(max(0.0, min(1.0, ms_ssim_val)), 4)
@@ -439,13 +522,27 @@ def _bjontegaard_avg_diff(
     integrate_over_psnr: bool,
 ) -> float:
     """Compute the average integrated difference between two cubic-fitted RD curves."""
-    r1 = np.asarray(rate1, dtype=np.float64)
-    r2 = np.asarray(rate2, dtype=np.float64)
-    d1 = np.asarray(psnr1, dtype=np.float64)
-    d2 = np.asarray(psnr2, dtype=np.float64)
+    r1 = _as_real_1d_array(
+        rate1,
+        ndim_error="Rate and PSNR inputs must be 1D sequences.",
+        type_error="Rate and PSNR arrays must contain only finite real numeric values.",
+    )
+    r2 = _as_real_1d_array(
+        rate2,
+        ndim_error="Rate and PSNR inputs must be 1D sequences.",
+        type_error="Rate and PSNR arrays must contain only finite real numeric values.",
+    )
+    d1 = _as_real_1d_array(
+        psnr1,
+        ndim_error="Rate and PSNR inputs must be 1D sequences.",
+        type_error="Rate and PSNR arrays must contain only finite real numeric values.",
+    )
+    d2 = _as_real_1d_array(
+        psnr2,
+        ndim_error="Rate and PSNR inputs must be 1D sequences.",
+        type_error="Rate and PSNR arrays must contain only finite real numeric values.",
+    )
 
-    if r1.ndim != 1 or r2.ndim != 1 or d1.ndim != 1 or d2.ndim != 1:
-        raise ValueError("Rate and PSNR inputs must be 1D sequences.")
     if len(r1) != len(d1) or len(r2) != len(d2):
         raise ValueError("Rate and PSNR arrays must have identical lengths.")
     if len(r1) < 4 or len(r2) < 4:
@@ -574,10 +671,11 @@ def evaluate_compression_suite(
     ssim_val = calculate_ssim(original, compressed, max_val=resolved_max_val)
     mae_val = calculate_mae(original, compressed)
     bpp_val = calculate_bpp(compressed_bytes, w, h)
+    raw_bpp = (compressed_bytes * 8.0) / (w * h)
     ratio_val = calculate_compression_ratio(orig_bytes, compressed_bytes)
 
     mse_val = float(np.mean((orig_float - comp_float) ** 2))
-    rd_cost = calculate_rate_distortion(bpp_val, mse_val, lambda_param=lambda_param)
+    rd_cost = calculate_rate_distortion(raw_bpp, mse_val, lambda_param=lambda_param)
 
     # Quality grading heuristic
     if psnr_val >= 38.0 and ssim_val >= 0.95:
