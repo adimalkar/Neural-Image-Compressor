@@ -32,7 +32,7 @@ def _as_real_1d_array(
     type_error: str,
 ) -> np.ndarray:
     """Validate and convert a 1D sequence/array of real numeric values to float64."""
-    if isinstance(values, (str, bytes)):
+    if isinstance(values, (str, bytes, bytearray)):
         raise ValueError(type_error)  # noqa: TRY004
     if isinstance(values, np.ndarray):
         if values.ndim != 1:
@@ -46,7 +46,10 @@ def _as_real_1d_array(
         raise ValueError(ndim_error)
     if not all(_is_real_scalar(item) for item in raw):
         raise ValueError(type_error)
-    return raw.astype(np.float64)
+    try:
+        return raw.astype(np.float64)
+    except OverflowError as exc:
+        raise ValueError(type_error) from exc
 
 
 def _validate_image_pair(
@@ -57,7 +60,11 @@ def _validate_image_pair(
         raise ValueError("Original and compressed images must have the same dimensions.")
     if original.size == 0:
         raise ValueError("Input images cannot be empty.")
-    if np.iscomplexobj(original) or np.iscomplexobj(compressed):
+    if original.dtype.kind not in ("i", "u", "f") or compressed.dtype.kind not in (
+        "i",
+        "u",
+        "f",
+    ):
         raise ValueError("Input images must contain real-valued numeric data.")
     orig_float = original.astype(np.float64)
     comp_float = compressed.astype(np.float64)
@@ -204,28 +211,31 @@ def calculate_psnr(
     orig_float, comp_float = _validate_image_pair(original, compressed)
     max_val_f = float(max_val)
 
-    # Rescale extreme magnitudes before squaring to prevent float64 overflow/underflow in MSE.
+    # Compute PSNR via normalized differences in log10 space to prevent float64
+    # overflow/underflow for extreme magnitudes, mixed scales, or large max_val.
     scale = max(float(np.max(np.abs(orig_float))), float(np.max(np.abs(comp_float))))
     if scale == 0.0:
         return float("inf")
-    if scale > 1e150 or scale < 1e-140:
-        scaled_diff = (orig_float / scale) - (comp_float / scale)
-        scaled_mse = float(np.mean(scaled_diff * scaled_diff))
-        if scaled_mse == 0.0:
-            return float("inf")
-        psnr = 20.0 * (
-            math.log10(max_val_f) - math.log10(scale) - 0.5 * math.log10(scaled_mse)
-        )
-        return round(psnr, 4)
 
-    # Calculate Mean Squared Error (MSE)
-    mse = float(np.mean((orig_float - comp_float) ** 2))
+    if scale > 1e307:
+        diff = (orig_float * 0.5) - (comp_float * 0.5)
+        log_scale_offset = math.log10(2.0)
+    else:
+        diff = orig_float - comp_float
+        log_scale_offset = 0.0
 
-    # If MSE is zero, it means no noise is present in the signal
-    if mse == 0.0:
+    diff_scale = float(np.max(np.abs(diff)))
+    if diff_scale == 0.0:
         return float("inf")
 
-    psnr = 20.0 * math.log10(max_val_f / math.sqrt(mse))
+    norm_diff = diff / diff_scale
+    scaled_mse = float(np.mean(norm_diff * norm_diff))
+    psnr = 20.0 * (
+        math.log10(max_val_f)
+        - log_scale_offset
+        - math.log10(diff_scale)
+        - 0.5 * math.log10(scaled_mse)
+    )
     return round(psnr, 4)
 
 
@@ -275,7 +285,7 @@ def calculate_bpp(compressed_size_bytes: int, width: int, height: int) -> float:
         raise ValueError("Image dimensions must be positive integers.")
 
     num_pixels = int(width) * int(height)
-    bpp = (compressed_size_bytes * 8.0) / num_pixels
+    bpp = (compressed_size_bytes / num_pixels) * 8.0
     return round(bpp, 4)
 
 
@@ -382,11 +392,17 @@ def calculate_ms_ssim(
     )
     if w_arr.size == 0:
         raise ValueError("weights must be a non-empty 1D sequence.")
-    if not np.all(np.isfinite(w_arr)) or np.any(w_arr < 0) or np.sum(w_arr) <= 0:
+    if not np.all(np.isfinite(w_arr)) or np.any(w_arr < 0):
         raise ValueError(
             "weights must contain finite non-negative values with a positive sum."
         )
-    norm_weights = w_arr / np.sum(w_arr)
+    max_w = float(np.max(w_arr))
+    if max_w <= 0.0:
+        raise ValueError(
+            "weights must contain finite non-negative values with a positive sum."
+        )
+    scaled_w = w_arr / max_w
+    norm_weights = scaled_w / np.sum(scaled_w)
 
     orig, comp = _validate_image_pair(original, compressed)
     if orig.ndim not in (2, 3):
@@ -478,7 +494,13 @@ def calculate_mae(original: np.ndarray, compressed: np.ndarray) -> float:
         float: MAE value representing average absolute pixel deviation
     """
     orig_float, comp_float = _validate_image_pair(original, compressed)
-    return round(float(np.mean(np.abs(orig_float - comp_float))), 4)
+    scale = max(float(np.max(np.abs(orig_float))), float(np.max(np.abs(comp_float))))
+    if scale > 1e307:
+        n = float(orig_float.size)
+        mae = float(np.sum(np.abs((orig_float / n) - (comp_float / n))))
+    else:
+        mae = float(np.mean(np.abs(orig_float - comp_float)))
+    return round(mae, 4)
 
 
 def calculate_rate_distortion(
@@ -671,7 +693,7 @@ def evaluate_compression_suite(
     ssim_val = calculate_ssim(original, compressed, max_val=resolved_max_val)
     mae_val = calculate_mae(original, compressed)
     bpp_val = calculate_bpp(compressed_bytes, w, h)
-    raw_bpp = (compressed_bytes * 8.0) / (w * h)
+    raw_bpp = (compressed_bytes / (w * h)) * 8.0
     ratio_val = calculate_compression_ratio(orig_bytes, compressed_bytes)
 
     mse_val = float(np.mean((orig_float - comp_float) ** 2))

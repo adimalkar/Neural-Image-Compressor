@@ -591,5 +591,98 @@ def test_evaluate_compression_suite_unrounded_bpp_in_rd_cost():
     assert suite["rd_cost"] == pytest.approx(8e-6, abs=1e-7)
 
 
+def test_psnr_mixed_scale_underflow_and_large_max_val_overflow():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        # Mixed-scale pixel difference previously underflowed diff**2 to 0.0 -> inf
+        a = np.array([[1.0, 0.0]], dtype=np.float64)
+        b = np.array([[1.0, 1e-200]], dtype=np.float64)
+        assert calculate_psnr(a, b, max_val=1.0) == pytest.approx(4003.0103, abs=1e-4)
+
+        # Large max_val / sqrt(mse) previously overflowed to inf
+        c = np.array([[1.0, 1.0]], dtype=np.float64)
+        d = np.array([[1.0, 1.0 - 1e-10]], dtype=np.float64)
+        assert calculate_psnr(c, d, max_val=1e308) == pytest.approx(6363.0103, abs=1e-4)
+
+        # Extreme opposite values near float64 max must not overflow subtraction
+        e = np.array([[1e308, 0.0]], dtype=np.float64)
+        f = np.array([[-1e308, 0.0]], dtype=np.float64)
+        assert calculate_psnr(e, f, max_val=1e308) == pytest.approx(-3.0103, abs=1e-4)
+
+
+def test_ms_ssim_weight_sum_overflow_safety():
+    zeros = np.zeros((176, 176), dtype=np.float64)
+    white = np.full((176, 176), 255.0, dtype=np.float64)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        expected = calculate_ms_ssim(zeros, white, weights=(1.0, 1.0))
+        # Huge weights previously overflowed np.sum(weights) to inf, yielding 1.0
+        actual = calculate_ms_ssim(zeros, white, weights=(1e308, 1e308))
+        assert actual == expected
+        assert actual < 0.1
+
+        # Mixed finite and near-max weights also normalize cleanly
+        assert calculate_ms_ssim(zeros, zeros, weights=(1.0, 1e308, 1e308)) == 1.0
+
+
+def test_bpp_and_mae_premature_overflow_safety():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        # Multiplying by 8.0 before dividing previously overflowed to inf
+        assert calculate_bpp(1e308, 10, 10) == pytest.approx(8e306, rel=1e-12)
+        assert calculate_bpp(10**308, 10, 10) == pytest.approx(8e306, rel=1e-12)
+
+        # evaluate_compression_suite must not overflow raw_bpp either
+        orig = np.zeros((10, 10), dtype=np.uint8)
+        suite = evaluate_compression_suite(
+            orig, orig, compressed_bytes=1e308, lambda_param=1.0
+        )
+        assert suite["bpp"] == pytest.approx(8e306, rel=1e-12)
+        assert suite["rd_cost"] == pytest.approx(8e306, rel=1e-12)
+
+        # MAE subtraction must not prematurely overflow when mean fits in float64
+        a = np.array([[1e308, 0.0, 0.0, 0.0]], dtype=np.float64)
+        b = np.array([[-1e308, 0.0, 0.0, 0.0]], dtype=np.float64)
+        assert calculate_mae(a, b) == pytest.approx(5e307, rel=1e-12)
+
+
+def test_non_numeric_image_dtypes_and_sequence_overflow_validation():
+    # bool, str, and object arrays (including complex-in-object) must raise ValueError
+    bad_images = [
+        np.array([[True, False], [False, True]]),
+        np.array([["1", "2"], ["3", "4"]]),
+        np.array([[1 + 2j, 0], [0, 0]], dtype=object),
+        np.array([[1.0, None], [0.0, 0.0]], dtype=object),
+        np.array([[True, False], [True, True]], dtype=object),
+    ]
+    for bad in bad_images:
+        with pytest.raises(ValueError, match="real-valued numeric"):
+            calculate_psnr(bad, bad)
+        with pytest.raises(ValueError, match="real-valued numeric"):
+            calculate_ssim(bad, bad)
+        with pytest.raises(ValueError, match="real-valued numeric"):
+            calculate_mae(bad, bad)
+
+    # Mixed valid + invalid dtype pair must also be rejected
+    good = np.ones((2, 2), dtype=np.float64)
+    with pytest.raises(ValueError, match="real-valued numeric"):
+        calculate_psnr(good, np.ones((2, 2), dtype=bool))
+
+    # Oversized Python ints and bytearray must raise ValueError, not OverflowError
+    r_ok = [0.1, 0.2, 0.4, 0.8]
+    p_ok = [28.0, 31.0, 34.0, 37.0]
+    img = np.ones((176, 176), dtype=np.uint8)
+    for bad_seq in ([10**400, 1.0, 2.0, 3.0], bytearray(b"1234")):
+        with pytest.raises(ValueError):
+            calculate_bd_rate(bad_seq, p_ok, r_ok, p_ok)
+        with pytest.raises(ValueError):
+            calculate_bd_psnr(r_ok, bad_seq, r_ok, p_ok)
+        with pytest.raises(ValueError):
+            calculate_ms_ssim(img, img, weights=bad_seq)
+
+
 if __name__ == "__main__":
     unittest.main()
