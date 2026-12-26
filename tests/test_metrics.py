@@ -684,5 +684,75 @@ def test_non_numeric_image_dtypes_and_sequence_overflow_validation():
             calculate_ms_ssim(img, img, weights=bad_seq)
 
 
+def test_psnr_subnormal_diff_alongside_extreme_values():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        # Unconditional halving when scale > 1e307 previously underflowed 5e-324 to 0.0 -> inf
+        a = np.array([[1e308, 0.0]], dtype=np.float64)
+        b = np.array([[1e308, 5e-324]], dtype=np.float64)
+        psnr = calculate_psnr(a, b, max_val=1.0)
+        assert np.isfinite(psnr)
+        assert psnr == pytest.approx(6469.1346, abs=1e-4)
+
+        # Elementwise overflow in opposite-sign extreme pixels still falls back safely
+        c = np.array([[1e308, 0.0]], dtype=np.float64)
+        d = np.array([[-1e308, 0.0]], dtype=np.float64)
+        assert calculate_psnr(c, d, max_val=1e308) == pytest.approx(-3.0103, abs=1e-4)
+
+
+def test_mae_and_suite_mse_mean_and_square_overflow_safety():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        # True MAE fits in float64, but np.mean() summation previously overflowed to inf
+        a_100 = np.full((10, 10), 1e307, dtype=np.float64)
+        b_100 = np.zeros((10, 10), dtype=np.float64)
+        assert calculate_mae(a_100, b_100) == pytest.approx(1e307, rel=1e-12)
+
+        a_big = np.full((1000, 1000), 1e305, dtype=np.float64)
+        b_big = np.zeros((1000, 1000), dtype=np.float64)
+        assert calculate_mae(a_big, b_big) == pytest.approx(1e305, rel=1e-12)
+
+        # Opposite-sign extreme pixels with finite mean still compute accurately
+        c = np.array([[1e308, -1e308]], dtype=np.float64)
+        d = np.array([[-1e308, -1e308]], dtype=np.float64)
+        assert calculate_mae(c, d) == pytest.approx(1e308, rel=1e-12)
+
+        # evaluate_compression_suite: np.mean(diff**2) previously overflowed to inf -> ValueError
+        x_mean = np.full((10, 10), 1e154, dtype=np.float64)
+        y_mean = np.zeros((10, 10), dtype=np.float64)
+        suite_mean = evaluate_compression_suite(
+            x_mean, y_mean, compressed_bytes=16, max_val=1e154
+        )
+        assert suite_mean["mse"] == pytest.approx(1e308, rel=1e-12)
+        assert np.isfinite(suite_mean["rd_cost"])
+
+        # evaluate_compression_suite: diff**2 overflowed elementwise even when true MSE fits
+        x_sq = np.array([[1e155] + [0.0] * 99], dtype=np.float64)
+        y_sq = np.zeros((1, 100), dtype=np.float64)
+        suite_sq = evaluate_compression_suite(
+            x_sq, y_sq, compressed_bytes=16, max_val=1e155
+        )
+        assert suite_sq["mse"] == pytest.approx(1e308, rel=1e-12)
+        assert np.isfinite(suite_sq["rd_cost"])
+
+        # True MSE genuinely exceeding float64 raises ValueError cleanly with no RuntimeWarning
+        x_huge = np.full((4, 4), 1e200, dtype=np.float64)
+        y_huge = np.full((4, 4), -1e200, dtype=np.float64)
+        with pytest.raises(ValueError, match="finite and non-negative"):
+            evaluate_compression_suite(x_huge, y_huge, compressed_bytes=16, max_val=1e200)
+
+
+def test_bpp_float_bytes_with_oversized_int_dimensions():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        # float / int where int > float64 max previously raised OverflowError
+        assert calculate_bpp(1e308, 10**309, 1) == pytest.approx(0.8, abs=1e-4)
+        assert calculate_bpp(1e308, 10**200, 10**200) == 0.0
+        assert calculate_bpp(1e-323, 10**400, 1) == 0.0
+        assert calculate_bpp(0.0, 10**400, 1) == 0.0
+
+
 if __name__ == "__main__":
     unittest.main()

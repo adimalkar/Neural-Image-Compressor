@@ -73,6 +73,19 @@ def _validate_image_pair(
     return orig_float, comp_float
 
 
+def _safe_diff(orig: np.ndarray, comp: np.ndarray) -> tuple[np.ndarray, float]:
+    """Return (diff, scale_factor) such that the true difference is diff * scale_factor.
+
+    Subtracts directly unless elementwise subtraction overflows float64,
+    preserving subnormal differences even when extreme finite values are present.
+    """
+    with np.errstate(over="ignore"):
+        diff = orig - comp
+    if np.all(np.isfinite(diff)):
+        return diff, 1.0
+    return (orig * 0.5) - (comp * 0.5), 2.0
+
+
 def _resolve_max_val(
     original: np.ndarray,
     compressed: np.ndarray,
@@ -213,17 +226,7 @@ def calculate_psnr(
 
     # Compute PSNR via normalized differences in log10 space to prevent float64
     # overflow/underflow for extreme magnitudes, mixed scales, or large max_val.
-    scale = max(float(np.max(np.abs(orig_float))), float(np.max(np.abs(comp_float))))
-    if scale == 0.0:
-        return float("inf")
-
-    if scale > 1e307:
-        diff = (orig_float * 0.5) - (comp_float * 0.5)
-        log_scale_offset = math.log10(2.0)
-    else:
-        diff = orig_float - comp_float
-        log_scale_offset = 0.0
-
+    diff, scale_factor = _safe_diff(orig_float, comp_float)
     diff_scale = float(np.max(np.abs(diff)))
     if diff_scale == 0.0:
         return float("inf")
@@ -232,7 +235,7 @@ def calculate_psnr(
     scaled_mse = float(np.mean(norm_diff * norm_diff))
     psnr = 20.0 * (
         math.log10(max_val_f)
-        - log_scale_offset
+        - math.log10(scale_factor)
         - math.log10(diff_scale)
         - 0.5 * math.log10(scaled_mse)
     )
@@ -285,7 +288,17 @@ def calculate_bpp(compressed_size_bytes: int, width: int, height: int) -> float:
         raise ValueError("Image dimensions must be positive integers.")
 
     num_pixels = int(width) * int(height)
-    bpp = (compressed_size_bytes / num_pixels) * 8.0
+    if compressed_size_bytes == 0:
+        return 0.0
+    try:
+        bpp = (compressed_size_bytes / num_pixels) * 8.0
+    except OverflowError:
+        log_bpp = (
+            math.log(float(compressed_size_bytes))
+            + math.log(8.0)
+            - math.log(num_pixels)
+        )
+        bpp = 0.0 if log_bpp < -745.0 else math.exp(log_bpp)
     return round(bpp, 4)
 
 
@@ -494,12 +507,13 @@ def calculate_mae(original: np.ndarray, compressed: np.ndarray) -> float:
         float: MAE value representing average absolute pixel deviation
     """
     orig_float, comp_float = _validate_image_pair(original, compressed)
-    scale = max(float(np.max(np.abs(orig_float))), float(np.max(np.abs(comp_float))))
-    if scale > 1e307:
-        n = float(orig_float.size)
-        mae = float(np.sum(np.abs((orig_float / n) - (comp_float / n))))
-    else:
-        mae = float(np.mean(np.abs(orig_float - comp_float)))
+    diff, scale_factor = _safe_diff(orig_float, comp_float)
+    abs_diff = np.abs(diff)
+    diff_scale = float(np.max(abs_diff))
+    if diff_scale == 0.0:
+        return 0.0
+    mean_norm = float(np.mean(abs_diff / diff_scale))
+    mae = (mean_norm * scale_factor) * diff_scale
     return round(mae, 4)
 
 
@@ -696,7 +710,17 @@ def evaluate_compression_suite(
     raw_bpp = (compressed_bytes / (w * h)) * 8.0
     ratio_val = calculate_compression_ratio(orig_bytes, compressed_bytes)
 
-    mse_val = float(np.mean((orig_float - comp_float) ** 2))
+    diff, scale_factor = _safe_diff(orig_float, comp_float)
+    diff_scale = float(np.max(np.abs(diff)))
+    if diff_scale == 0.0:
+        mse_val = 0.0
+    else:
+        norm_diff = diff / diff_scale
+        scaled_mse = float(np.mean(norm_diff * norm_diff))
+        with np.errstate(over="ignore"):
+            mse_val = (
+                (((scaled_mse * scale_factor) * scale_factor) * diff_scale) * diff_scale
+            )
     rd_cost = calculate_rate_distortion(raw_bpp, mse_val, lambda_param=lambda_param)
 
     # Quality grading heuristic
