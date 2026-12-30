@@ -260,7 +260,7 @@ def calculate_compression_ratio(
     if not _is_finite_real(compressed_size_bytes) or compressed_size_bytes <= 0:
         raise ValueError("Compressed size must be a finite positive integer.")
 
-    return round(original_size_bytes / compressed_size_bytes, 2)
+    return round(float(original_size_bytes) / float(compressed_size_bytes), 2)
 
 
 def calculate_bpp(compressed_size_bytes: int, width: int, height: int) -> float:
@@ -288,16 +288,13 @@ def calculate_bpp(compressed_size_bytes: int, width: int, height: int) -> float:
         raise ValueError("Image dimensions must be positive integers.")
 
     num_pixels = int(width) * int(height)
-    if compressed_size_bytes == 0:
+    size_f = float(compressed_size_bytes)
+    if size_f == 0.0:
         return 0.0
     try:
-        bpp = (compressed_size_bytes / num_pixels) * 8.0
+        bpp = (size_f / num_pixels) * 8.0
     except OverflowError:
-        log_bpp = (
-            math.log(float(compressed_size_bytes))
-            + math.log(8.0)
-            - math.log(num_pixels)
-        )
+        log_bpp = math.log(size_f) + math.log(8.0) - math.log(num_pixels)
         bpp = 0.0 if log_bpp < -745.0 else math.exp(log_bpp)
     return round(bpp, 4)
 
@@ -545,8 +542,27 @@ def calculate_rate_distortion(
             "Lagrange multiplier lambda_param must be finite and non-negative."
         )
 
-    cost = distortion_mse + (lambda_param * bpp)
-    return round(float(cost), 6)
+    cost = float(distortion_mse) + (float(lambda_param) * float(bpp))
+    return round(cost, 6)
+
+
+def _map_axis_to_unit(
+    values: np.ndarray, lo: float, hi: float, min_int: float, max_int: float
+) -> tuple[np.ndarray, float, float]:
+    """Map [lo, hi] linearly onto [-1, 1] without span or tiny-span division overflow."""
+    with np.errstate(over="ignore"):
+        span = hi - lo
+    if math.isfinite(span):
+        u_vals = 2.0 * ((values - lo) / span) - 1.0
+        u_min = 2.0 * ((min_int - lo) / span) - 1.0
+        u_max = 2.0 * ((max_int - lo) / span) - 1.0
+        return u_vals, u_min, u_max
+    half_lo = lo * 0.5
+    half_span = (hi * 0.5) - half_lo
+    u_vals = 2.0 * (((values * 0.5) - half_lo) / half_span) - 1.0
+    u_min = 2.0 * (((min_int * 0.5) - half_lo) / half_span) - 1.0
+    u_max = 2.0 * (((max_int * 0.5) - half_lo) / half_span) - 1.0
+    return u_vals, u_min, u_max
 
 
 def _bjontegaard_avg_diff(
@@ -621,14 +637,40 @@ def _bjontegaard_avg_diff(
             f"No overlapping {axis_label} range between the two Rate-Distortion curves."
         )
 
-    # Fit 3rd-order polynomials in domain-normalized coordinates [-1, 1] to avoid
-    # Vandermonde ill-conditioning on tightly clustered RD points.
-    poly_int1 = np.polynomial.Polynomial.fit(x1, y1, 3).integ()
-    poly_int2 = np.polynomial.Polynomial.fit(x2, y2, 3).integ()
+    # Fit and integrate 3rd-order polynomials directly in normalized [-1, 1]
+    # coordinates (domain == window) so Polynomial.fit/integ avoid Vandermonde
+    # ill-conditioning, span/division overflow, and extreme-value NaNs.
+    lo1, hi1 = float(np.min(x1)), float(np.max(x1))
+    lo2, hi2 = float(np.min(x2)), float(np.max(x2))
+    u1, u1_min, u1_max = _map_axis_to_unit(x1, lo1, hi1, min_int, max_int)
+    u2, u2_min, u2_max = _map_axis_to_unit(x2, lo2, hi2, min_int, max_int)
+    du1 = u1_max - u1_min
+    du2 = u2_max - u2_min
+    if du1 <= 0.0 or du2 <= 0.0:
+        raise ValueError(
+            "Fitted Bjontegaard polynomials diverged; curve difference cannot be computed."
+        )
 
-    int1 = float(poly_int1(max_int) - poly_int1(min_int))
-    int2 = float(poly_int2(max_int) - poly_int2(min_int))
-    avg_diff = (int2 - int1) / (max_int - min_int)
+    y_max = max(float(np.max(np.abs(y1))), float(np.max(np.abs(y2))))
+    if y_max > 1e150 or (0.0 < y_max < 1e-150):
+        y1_fit = y1 / y_max
+        y2_fit = y2 / y_max
+        y_scale = y_max
+    else:
+        y1_fit = y1
+        y2_fit = y2
+        y_scale = 1.0
+
+    poly_int1 = np.polynomial.Polynomial.fit(
+        u1, y1_fit, 3, domain=[-1.0, 1.0], window=[-1.0, 1.0]
+    ).integ()
+    poly_int2 = np.polynomial.Polynomial.fit(
+        u2, y2_fit, 3, domain=[-1.0, 1.0], window=[-1.0, 1.0]
+    ).integ()
+
+    avg1 = float(poly_int1(u1_max) - poly_int1(u1_min)) / du1
+    avg2 = float(poly_int2(u2_max) - poly_int2(u2_min)) / du2
+    avg_diff = (avg2 - avg1) * y_scale
     if not math.isfinite(avg_diff):
         raise ValueError(
             "Fitted Bjontegaard polynomials diverged; curve difference cannot be computed."
@@ -707,7 +749,7 @@ def evaluate_compression_suite(
     ssim_val = calculate_ssim(original, compressed, max_val=resolved_max_val)
     mae_val = calculate_mae(original, compressed)
     bpp_val = calculate_bpp(compressed_bytes, w, h)
-    raw_bpp = (compressed_bytes / (w * h)) * 8.0
+    raw_bpp = (float(compressed_bytes) / (w * h)) * 8.0
     ratio_val = calculate_compression_ratio(orig_bytes, compressed_bytes)
 
     diff, scale_factor = _safe_diff(orig_float, comp_float)
