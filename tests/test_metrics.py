@@ -754,5 +754,94 @@ def test_bpp_float_bytes_with_oversized_int_dimensions():
         assert calculate_bpp(0.0, 10**400, 1) == 0.0
 
 
+def test_bjontegaard_extreme_axis_and_value_stability():
+    r_ok = [0.1, 0.2, 0.4, 0.8]
+    r_better = [0.08, 0.16, 0.32, 0.64]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        # Huge independent-axis span previously overflowed mapparms subtraction
+        huge_psnr = [-1e308, -0.5e308, 0.5e308, 1e308]
+        assert calculate_bd_rate(r_ok, huge_psnr, r_ok, huge_psnr) == 0.0
+        assert calculate_bd_rate(r_ok, huge_psnr, r_better, huge_psnr) == pytest.approx(
+            -20.0, abs=0.01
+        )
+
+        # Tiny independent-axis span previously overflowed mapparms division (2.0 / oldlen)
+        subnormal_psnr = [0.0, 1e-323, 2e-323, 3e-323]
+        assert calculate_bd_rate(r_ok, subnormal_psnr, r_ok, subnormal_psnr) == 0.0
+        tiny_psnr = [0.0, 1e-309, 2e-309, 3e-309]
+        assert calculate_bd_rate(r_ok, tiny_psnr, r_better, tiny_psnr) == pytest.approx(
+            -20.0, abs=0.01
+        )
+
+        # Huge dependent values previously emitted invalid multiply NaN in polyint
+        huge_y = [1e308, 1e308, 1e308, 1e308]
+        assert calculate_bd_psnr(r_ok, huge_y, r_ok, huge_y) == 0.0
+        with pytest.raises(ValueError, match="diverged"):
+            calculate_bd_psnr(r_ok, huge_y, r_ok, [-1e308] * 4)
+
+        # Wide rate span with large PSNR previously overflowed polyint coefficient scaling
+        wide_rates = [1e-300, 1e-100, 1e100, 1e300]
+        assert calculate_bd_psnr(wide_rates, [1e307] * 4, wide_rates, [1e307] * 4) == 0.0
+
+        # Collapsed overlap interval in normalized coordinates raises cleanly
+        with pytest.raises(ValueError, match="diverged"):
+            calculate_bd_rate(
+                r_ok,
+                [0.0, 1e99, 5e99, 1e100],
+                r_ok,
+                [1.0, 1.3, 1.7, 2.0],
+            )
+
+
+def test_narrow_float_scalar_promotion_and_return_types():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        # np.float16 / np.float32 scalars must promote to float64 before arithmetic/rounding
+        bpp_f16 = calculate_bpp(np.float16(10000), 10, 10)
+        assert bpp_f16 == 800.0
+        assert type(bpp_f16) is float
+
+        bpp_f32 = calculate_bpp(np.float32(1e38), 10, 10)
+        assert bpp_f32 == pytest.approx(8e36, rel=1e-6)
+        assert type(bpp_f32) is float
+
+        assert type(calculate_bpp(np.float32(10.0), 10, 10)) is float
+
+        ratio_f16 = calculate_compression_ratio(np.float16(10000), np.float16(0.5))
+        assert ratio_f16 == 20000.0
+        assert type(ratio_f16) is float
+
+        ratio_f32 = calculate_compression_ratio(np.float32(1e38), np.float32(0.1))
+        assert ratio_f32 == pytest.approx(1e39, rel=1e-6)
+        assert type(ratio_f32) is float
+
+        assert type(calculate_compression_ratio(np.float32(100.0), np.float32(25.0))) is float
+
+        rd_f16 = calculate_rate_distortion(
+            np.float16(10000), np.float16(0.0), np.float16(10.0)
+        )
+        assert rd_f16 == 100000.0
+        assert type(rd_f16) is float
+
+        rd_f32 = calculate_rate_distortion(
+            np.float32(1e38), np.float32(0.0), np.float32(10.0)
+        )
+        assert rd_f32 == pytest.approx(1e39, rel=1e-6)
+        assert type(rd_f32) is float
+
+        orig = np.zeros((10, 10), dtype=np.uint8)
+        suite = evaluate_compression_suite(
+            orig, orig, compressed_bytes=np.float16(10000), lambda_param=np.float16(1.0)
+        )
+        assert suite["bpp"] == 800.0
+        assert suite["rd_cost"] == 800.0
+        assert type(suite["bpp"]) is float
+        assert type(suite["compression_ratio"]) is float
+
+
 if __name__ == "__main__":
     unittest.main()
